@@ -1,6 +1,6 @@
 [package]
 name = "colab-pulse"
-version = "1.0.0"
+version = "1.0.1"
 description = "Cross-platform desktop manager for Google Colab CLI"
 authors = ["ColabPulse"]
 edition = "2021"

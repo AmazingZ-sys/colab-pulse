@@ -4,6 +4,14 @@ All notable changes to **ColabPulse** will be documented in this file.
 
 ## [Unreleased]
 
+## [v1.0.1] - 2026-12-15
+
+### Changed
+- 开启 GitHub Release 自动触发三端打包（macOS Apple Silicon & Intel、Windows MSI/NSIS、Linux DEB/RPM/AppImage）。
+- 启用 Tauri 签名自动更新与 `latest.json` 生成，支持从 `v1.0.0` 一键应用内自动下载校验并重启升级至 `v1.0.1`。
+- 版本管理脚本 `pnpm version:bump` 支持自动同步 `src-tauri/Cargo.lock`。
+
+
 ## [v1.0.0] - 2026-12-15
 
 ### Added
