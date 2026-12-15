@@ -1,0 +1,19 @@
+# Changelog
+
+All notable changes to **ColabPulse** will be documented in this file.
+
+## [Unreleased]
+
+## [v1.0.0] - 2026-12-15
+
+### Added
+- **底层 Google Colab CLI 驱动**：跨平台自动发现 `colab` / `ssh` 可执行文件、一键安装/升级 CLI、自动探测系统及本地代理并注入 `NO_PROXY` 回环绕过。
+- **多账号独立控制**：支持 OAuth2 浏览器一键回调登录、远程授权码粘贴、一键导入本机默认 `colab` CLI 账号、导入 ADC JSON 与自动扫描 `~/.config/colab-cli/adc-*.json` 副账号，凭据按 `0600` 权限完全隔离。
+- **抢机器轮询引擎 (GPU Sniper)**：支持多账号池容灾轮询与多机型优先级阶梯（`H100 / G4 / A100 / L4 / T4 / TPU v6e1 / v5e1 / CPU` + `--high-mem`），抢到后可自动联动 Drive 挂载、开机命令与 SSH 隧道。
+- **Google Drive 自动挂载**：底层调用 `colab drivemount`（Unix 自动 `setsid` 脱离 TTY），自动打开浏览器授权并后台轮询 `credentials-propagation?dryrun=true`，授权完成自动续跑完成挂载。
+- **Google Drive 备份与恢复进度监控**：VM 侧独立守护进程脱离内核执行，支持增量同步、`.tar.gz` 压缩快照与自定义脚本，实时展示百分比、字节数、文件数、实时速率曲线（MB/s）与 ETA。
+- **开机 / 关机自定义终端命令（含本机双端同步钩子）**：支持远端 VM 开/关机脚本 + 本机前置推送 / 停机前落盘核验（`$COLAB_BACKUP_MARKER`）/ 停机后回拉同步，内置 ComfyUI + Toonflow 双端同步流与多套默认预设。
+- **Colab 实例实时系统监控**：实时采集 GPU 算力 / 显存 / 温度 / 功耗、CPU / Load、RAM、网络吞吐、磁盘与 Drive 空间及 Top 内存进程。
+- **SSH 多端口保活隧道**：单条压缩 SSH 隧道复用任意自定义端口（预置 ComfyUI `8188`、Toonflow Web `13000→3000`、Toonflow MCP `10589→10588`），支持行内随时增删端口、心跳保活、断线退避重连及 HTTP 429 自动 `--force` 恢复。
+- **版本管理与自动更新**：集成 Tauri v2 签名自动更新（`tauri-plugin-updater` + `latest.json`）与 GitHub Releases 自动回退检查，内置统一版本升级脚本 `pnpm version:bump`。
+- **防内存泄露架构与诊断面板**：固定容量 `BoundedRing` 环形缓冲区、`TaskRegistry` 取消令牌托管、进程组树回收、实时 RSS 内存与子进程监控。
