@@ -65,6 +65,19 @@ if (cargoUpdated === cargoRaw && current !== nextVersion) {
 }
 fs.writeFileSync(cargoTomlPath, cargoUpdated, "utf8");
 
+// 3b. src-tauri/Cargo.lock (keep --locked CI builds in sync offline)
+const cargoLockPath = path.join(root, "src-tauri", "Cargo.lock");
+if (fs.existsSync(cargoLockPath)) {
+  const lockRaw = fs.readFileSync(cargoLockPath, "utf8");
+  const lockUpdated = lockRaw.replace(
+    /(\[\[package\]\]\nname = "colab-pulse"\nversion = ")([^"]+)(")/,
+    `$1${nextVersion}$3`
+  );
+  if (lockUpdated !== lockRaw) {
+    fs.writeFileSync(cargoLockPath, lockUpdated, "utf8");
+  }
+}
+
 // 4. CHANGELOG.md
 const today = new Date().toISOString().slice(0, 10);
 if (fs.existsSync(changelogPath)) {
