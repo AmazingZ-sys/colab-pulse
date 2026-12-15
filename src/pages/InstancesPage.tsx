@@ -4,6 +4,7 @@ import {
   Cpu,
   ExternalLink,
   HardDrive,
+  Loader2,
   MemoryStick,
   Network,
   Play,
@@ -33,6 +34,7 @@ interface InstancesPageProps {
   sessions: ColabSession[];
   monitors: Record<string, SessionMonitorState>;
   config: AppConfig | null;
+  loading?: boolean;
   onRefreshSessions: () => Promise<void>;
   onToast: (type: "info" | "success" | "error", msg: string) => void;
   onNavigate: (tab: string) => void;
@@ -43,6 +45,7 @@ export const InstancesPage: React.FC<InstancesPageProps> = ({
   sessions,
   monitors,
   config,
+  loading = false,
   onRefreshSessions,
   onToast,
   onNavigate,
@@ -452,7 +455,17 @@ export const InstancesPage: React.FC<InstancesPageProps> = ({
       )}
 
       {/* Main Split: Session List + Live Monitor */}
-      {sessions.length === 0 ? (
+      {loading && sessions.length === 0 ? (
+        <div className="rounded-2xl bg-[#121722] border border-white/8 p-12 text-center">
+          <div className="w-12 h-12 mx-auto rounded-2xl bg-cyan-500/12 border border-cyan-500/25 flex items-center justify-center mb-4">
+            <Loader2 className="w-6 h-6 text-cyan-400 animate-spin" />
+          </div>
+          <p className="text-sm text-slate-200 font-medium">正在同步运行中的 Colab 实例...</p>
+          <p className="text-xs text-slate-500 mt-1">
+            正在并发拉取已托管账号的活跃会话与系统监控状态，请稍候
+          </p>
+        </div>
+      ) : sessions.length === 0 ? (
         <div className="rounded-2xl bg-[#121722] border border-dashed border-white/12 p-12 text-center">
           <Activity className="w-8 h-8 text-slate-500 mx-auto mb-3" />
           <p className="text-sm text-slate-300 font-medium">当前没有正在运行的 Colab 实例</p>

@@ -5,6 +5,7 @@ import {
   ExternalLink,
   FolderKey,
   KeyRound,
+  Loader2,
   Plus,
   RefreshCw,
   ShieldAlert,
@@ -22,6 +23,8 @@ interface AccountsPageProps {
   accounts: AccountProfile[];
   sessions: ColabSession[];
   envInfo: CliEnvironmentInfo | null;
+  loading?: boolean;
+  sessionsLoading?: boolean;
   onRefreshAccounts: () => Promise<void>;
   onRefreshSessions: () => Promise<void>;
   onToast: (type: "info" | "success" | "error", msg: string) => void;
@@ -32,6 +35,8 @@ export const AccountsPage: React.FC<AccountsPageProps> = ({
   accounts,
   sessions,
   envInfo,
+  loading = false,
+  sessionsLoading = false,
   onRefreshAccounts,
   onRefreshSessions,
   onToast,
@@ -235,7 +240,7 @@ export const AccountsPage: React.FC<AccountsPageProps> = ({
           </button>
           <button
             onClick={handleRefreshAll}
-            disabled={refreshingAll || accounts.length === 0}
+            disabled={loading || refreshingAll || accounts.length === 0}
             className="inline-flex items-center gap-1.5 px-3 py-2 rounded-lg text-xs font-medium bg-slate-800/90 text-slate-200 border border-white/10 hover:bg-slate-700 transition disabled:opacity-50"
           >
             <RefreshCw className={`w-3.5 h-3.5 ${refreshingAll ? "animate-spin" : ""}`} />
@@ -263,12 +268,21 @@ export const AccountsPage: React.FC<AccountsPageProps> = ({
             <span>托管账号数</span>
             <Users className="w-4 h-4 text-amber-400" />
           </div>
-          <div className="mt-2 text-2xl font-bold font-mono text-white">
-            {accounts.length}
-          </div>
-          <div className="mt-1 text-[11px] text-slate-500">
-            {accounts.filter((a) => a.health === "active").length} 个健康在线
-          </div>
+          {loading ? (
+            <>
+              <div className="mt-2.5 h-7 w-14 rounded-md bg-white/8 animate-pulse" />
+              <div className="mt-2 h-3 w-20 rounded bg-white/5 animate-pulse" />
+            </>
+          ) : (
+            <>
+              <div className="mt-2 text-2xl font-bold font-mono text-white">
+                {accounts.length}
+              </div>
+              <div className="mt-1 text-[11px] text-slate-500">
+                {accounts.filter((a) => a.health === "active").length} 个健康在线
+              </div>
+            </>
+          )}
         </div>
 
         <div className="rounded-xl bg-[#121722] border border-white/8 p-4">
@@ -276,12 +290,21 @@ export const AccountsPage: React.FC<AccountsPageProps> = ({
             <span>总剩余计算单元</span>
             <Coins className="w-4 h-4 text-emerald-400" />
           </div>
-          <div className="mt-2 text-2xl font-bold font-mono text-emerald-400">
-            {totalCu.toFixed(1)} <span className="text-xs font-normal text-slate-400">CU</span>
-          </div>
-          <div className="mt-1 text-[11px] text-slate-500">
-            约可跑 L4 {(totalCu / 2.33).toFixed(0)} 小时
-          </div>
+          {loading ? (
+            <>
+              <div className="mt-2.5 h-7 w-24 rounded-md bg-white/8 animate-pulse" />
+              <div className="mt-2 h-3 w-28 rounded bg-white/5 animate-pulse" />
+            </>
+          ) : (
+            <>
+              <div className="mt-2 text-2xl font-bold font-mono text-emerald-400">
+                {totalCu.toFixed(1)} <span className="text-xs font-normal text-slate-400">CU</span>
+              </div>
+              <div className="mt-1 text-[11px] text-slate-500">
+                约可跑 L4 {(totalCu / 2.33).toFixed(0)} 小时
+              </div>
+            </>
+          )}
         </div>
 
         <div className="rounded-xl bg-[#121722] border border-white/8 p-4">
@@ -289,28 +312,55 @@ export const AccountsPage: React.FC<AccountsPageProps> = ({
             <span>当前总消耗速率</span>
             <RefreshCw className="w-4 h-4 text-orange-400" />
           </div>
-          <div className="mt-2 text-2xl font-bold font-mono text-orange-400">
-            {totalRate.toFixed(2)} <span className="text-xs font-normal text-slate-400">CU/h</span>
-          </div>
-          <div className="mt-1 text-[11px] text-slate-500">
-            {totalRate > 0 ? "正在计费中，用完请及时停机" : "当前零计费消耗"}
-          </div>
+          {loading ? (
+            <>
+              <div className="mt-2.5 h-7 w-24 rounded-md bg-white/8 animate-pulse" />
+              <div className="mt-2 h-3 w-24 rounded bg-white/5 animate-pulse" />
+            </>
+          ) : (
+            <>
+              <div className="mt-2 text-2xl font-bold font-mono text-orange-400">
+                {totalRate.toFixed(2)} <span className="text-xs font-normal text-slate-400">CU/h</span>
+              </div>
+              <div className="mt-1 text-[11px] text-slate-500">
+                {totalRate > 0 ? "正在计费中，用完请及时停机" : "当前零计费消耗"}
+              </div>
+            </>
+          )}
         </div>
 
         <div className="rounded-xl bg-[#121722] border border-white/8 p-4">
           <div className="flex items-center justify-between text-xs text-slate-400">
             <span>运行中机器实例</span>
-            <CheckCircle2 className="w-4 h-4 text-cyan-400" />
+            {sessionsLoading ? (
+              <Loader2 className="w-4 h-4 text-cyan-400 animate-spin" />
+            ) : (
+              <CheckCircle2 className="w-4 h-4 text-cyan-400" />
+            )}
           </div>
-          <div className="mt-2 text-2xl font-bold font-mono text-cyan-400">
-            {Math.max(sessions.length, totalActive)}
-          </div>
-          <button
-            onClick={() => onNavigate("instances")}
-            className="mt-1 text-[11px] text-cyan-400/90 hover:text-cyan-300 transition"
-          >
-            前往实例与系统监控 →
-          </button>
+          {loading ? (
+            <>
+              <div className="mt-2.5 h-7 w-14 rounded-md bg-white/8 animate-pulse" />
+              <div className="mt-2 h-3 w-28 rounded bg-white/5 animate-pulse" />
+            </>
+          ) : (
+            <>
+              <div className="mt-2 text-2xl font-bold font-mono text-cyan-400 flex items-center gap-2">
+                <span>{Math.max(sessions.length, totalActive)}</span>
+                {sessionsLoading && (
+                  <span className="text-[10px] font-sans font-normal text-cyan-300/75">
+                    同步中...
+                  </span>
+                )}
+              </div>
+              <button
+                onClick={() => onNavigate("instances")}
+                className="mt-1 text-[11px] text-cyan-400/90 hover:text-cyan-300 transition"
+              >
+                前往实例与系统监控 →
+              </button>
+            </>
+          )}
         </div>
       </div>
 
@@ -331,7 +381,54 @@ export const AccountsPage: React.FC<AccountsPageProps> = ({
       )}
 
       {/* Account Cards */}
-      {accounts.length === 0 ? (
+      {loading ? (
+        <div className="space-y-4">
+          <div className="flex items-center gap-2.5 px-4 py-3 rounded-xl bg-[#121722] border border-white/8 text-xs text-slate-300">
+            <Loader2 className="w-4 h-4 text-amber-400 animate-spin shrink-0" />
+            <span>正在加载托管账号、凭据状态与本地配置...</span>
+          </div>
+          <div className="grid grid-cols-1 md:grid-cols-2 xl:grid-cols-3 gap-4">
+            {[0, 1, 2].map((idx) => (
+              <div
+                key={idx}
+                className="rounded-xl bg-[#121722] border border-white/8 p-4 space-y-4 animate-pulse"
+              >
+                <div className="flex items-start justify-between gap-2">
+                  <div className="space-y-2 flex-1">
+                    <div className="flex items-center gap-2">
+                      <div className="h-4 w-28 rounded bg-white/10" />
+                      <div className="h-4 w-14 rounded bg-white/6" />
+                    </div>
+                    <div className="h-3 w-44 rounded bg-white/6" />
+                  </div>
+                  <div className="h-5 w-14 rounded-full bg-white/8" />
+                </div>
+                <div className="grid grid-cols-3 gap-2 rounded-lg bg-slate-950/60 border border-white/5 p-2.5">
+                  <div className="space-y-1.5">
+                    <div className="h-2.5 w-10 rounded bg-white/6" />
+                    <div className="h-4 w-12 rounded bg-white/10" />
+                  </div>
+                  <div className="space-y-1.5">
+                    <div className="h-2.5 w-10 rounded bg-white/6" />
+                    <div className="h-4 w-10 rounded bg-white/10" />
+                  </div>
+                  <div className="space-y-1.5">
+                    <div className="h-2.5 w-10 rounded bg-white/6" />
+                    <div className="h-4 w-8 rounded bg-white/10" />
+                  </div>
+                </div>
+                <div className="flex items-center justify-between pt-2 border-t border-white/6">
+                  <div className="h-3 w-24 rounded bg-white/6" />
+                  <div className="flex items-center gap-1.5">
+                    <div className="h-6 w-6 rounded-lg bg-white/8" />
+                    <div className="h-6 w-6 rounded-lg bg-white/8" />
+                  </div>
+                </div>
+              </div>
+            ))}
+          </div>
+        </div>
+      ) : accounts.length === 0 ? (
         <div className="rounded-2xl bg-[#121722] border border-dashed border-white/15 p-12 text-center">
           <div className="w-12 h-12 mx-auto rounded-2xl bg-amber-500/15 border border-amber-500/30 flex items-center justify-center mb-4">
             <Users className="w-6 h-6 text-amber-400" />

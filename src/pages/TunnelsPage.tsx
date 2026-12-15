@@ -4,6 +4,7 @@ import {
   Copy,
   ExternalLink,
   Layers,
+  Loader2,
   Play,
   Plus,
   RefreshCw,
@@ -25,6 +26,7 @@ interface TunnelsPageProps {
   accounts: AccountProfile[];
   sessions: ColabSession[];
   tunnels: TunnelRuntimeState[];
+  loading?: boolean;
   onRefreshTunnels: () => Promise<void>;
   onToast: (type: "info" | "success" | "error", msg: string) => void;
 }
@@ -57,6 +59,7 @@ export const TunnelsPage: React.FC<TunnelsPageProps> = ({
   accounts,
   sessions,
   tunnels,
+  loading = false,
   onRefreshTunnels,
   onToast,
 }) => {
@@ -338,7 +341,15 @@ export const TunnelsPage: React.FC<TunnelsPageProps> = ({
         </button>
       </div>
 
-      {tunnels.length === 0 ? (
+      {loading && tunnels.length === 0 ? (
+        <div className="rounded-2xl bg-[#121722] border border-white/8 p-12 text-center">
+          <div className="w-12 h-12 mx-auto rounded-2xl bg-cyan-500/12 border border-cyan-500/25 flex items-center justify-center mb-4">
+            <Loader2 className="w-6 h-6 text-cyan-400 animate-spin" />
+          </div>
+          <p className="text-sm font-medium text-slate-200">正在加载 SSH 保活隧道配置...</p>
+          <p className="text-xs text-slate-500 mt-1">正在恢复已保存的多端口映射与保活状态</p>
+        </div>
+      ) : tunnels.length === 0 ? (
         <div className="rounded-2xl bg-[#121722] border border-dashed border-white/12 p-12 text-center">
           <Cable className="w-8 h-8 text-cyan-400/60 mx-auto mb-3" />
           <p className="text-sm font-medium text-slate-200">尚未配置 SSH 保活隧道</p>

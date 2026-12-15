@@ -6,6 +6,7 @@ import {
   Cloud,
   Cpu,
   Crosshair,
+  Loader2,
   Settings,
   TerminalSquare,
   Users,
@@ -59,6 +60,9 @@ const NAV_ITEMS = [
 
 export default function App() {
   const [activeTab, setActiveTab] = useState("accounts");
+  const [initialLoading, setInitialLoading] = useState(true);
+  const [envLoading, setEnvLoading] = useState(true);
+  const [sessionsLoading, setSessionsLoading] = useState(false);
   const [config, setConfig] = useState<AppConfig | null>(null);
   const [envInfo, setEnvInfo] = useState<CliEnvironmentInfo | null>(null);
   const [versionInfo, setVersionInfo] = useState<AppVersionInfo | null>(null);
@@ -94,15 +98,23 @@ export default function App() {
   }, []);
 
   const refreshSessions = useCallback(async () => {
+    setSessionsLoading(true);
     try {
       setSessions(await api.listSessions());
-    } catch {}
+    } catch {
+    } finally {
+      setSessionsLoading(false);
+    }
   }, []);
 
   const refreshEnv = useCallback(async () => {
+    setEnvLoading(true);
     try {
       setEnvInfo(await api.getCliEnvironment());
-    } catch {}
+    } catch {
+    } finally {
+      setEnvLoading(false);
+    }
   }, []);
 
   const refreshDiag = useCallback(async () => {
@@ -157,16 +169,16 @@ export default function App() {
     [pushToast]
   );
 
-  // Initial hydration
+  // Initial hydration: fast local state first (never blocked by slow CLI/network probe)
   useEffect(() => {
     let alive = true;
     let updateTimer: number | undefined;
+
     (async () => {
       try {
-        const [cfg, env, ver, accs, snipers, mounts, profs, jobs, tuns, mons, glLogs] =
+        const [cfg, ver, accs, snipers, mounts, profs, jobs, tuns, mons, glLogs] =
           await Promise.all([
             api.getAppConfig(),
-            api.getCliEnvironment(),
             api.getAppVersionInfo(),
             api.listAccounts(),
             api.listSniperTasks(),
@@ -179,7 +191,6 @@ export default function App() {
           ]);
         if (!alive) return;
         setConfig(cfg);
-        setEnvInfo(env);
         setVersionInfo(ver);
         setAccounts(accs);
         setSniperTasks(snipers);
@@ -193,7 +204,16 @@ export default function App() {
         setLogs(glLogs.slice(-MAX_FRONTEND_LOGS));
 
         if (accs.length > 0) {
-          api.listSessions().then((s) => alive && setSessions(s)).catch(() => {});
+          setSessionsLoading(true);
+          api
+            .listSessions()
+            .then((s) => {
+              if (alive) setSessions(s);
+            })
+            .catch(() => {})
+            .finally(() => {
+              if (alive) setSessionsLoading(false);
+            });
         }
 
         if (cfg.autoCheckUpdates) {
@@ -203,8 +223,24 @@ export default function App() {
             }
           }, 3000);
         }
-      } catch {}
+      } catch {
+      } finally {
+        if (alive) setInitialLoading(false);
+      }
     })();
+
+    // Asynchronous CLI & proxy detection (spawns colab CLI; runs independently in background)
+    setEnvLoading(true);
+    api
+      .getCliEnvironment()
+      .then((env) => {
+        if (alive) setEnvInfo(env);
+      })
+      .catch(() => {})
+      .finally(() => {
+        if (alive) setEnvLoading(false);
+      });
+
     refreshDiag();
     return () => {
       alive = false;
@@ -354,7 +390,7 @@ export default function App() {
                   ColabPulse
                 </div>
                 <div className="text-[10px] font-mono text-amber-400/90">
-                  CLI 桌面控制台 v{versionInfo?.version ?? "1.0.0"}
+                  CLI 桌面控制台 {versionInfo ? `v${versionInfo.version}` : ""}
                 </div>
               </div>
             </div>
@@ -409,17 +445,28 @@ export default function App() {
           <div className="p-3 border-t border-white/6 space-y-1.5 text-[11px] font-mono">
             <div className="flex items-center justify-between">
               <span className="text-slate-500">colab CLI</span>
-              <span className={envInfo?.colabFound ? "text-emerald-400" : "text-rose-400"}>
-                {envInfo?.colabFound ? `v${envInfo.colabVersion ?? "ok"}` : "未安装"}
-              </span>
+              {envLoading && !envInfo ? (
+                <span className="inline-flex items-center gap-1 text-slate-400">
+                  <Loader2 className="w-3 h-3 animate-spin text-amber-400" />
+                  检测中...
+                </span>
+              ) : (
+                <span className={envInfo?.colabFound ? "text-emerald-400" : "text-rose-400"}>
+                  {envInfo?.colabFound ? `v${envInfo.colabVersion ?? "ok"}` : "未安装"}
+                </span>
+              )}
             </div>
             <div className="flex items-center justify-between">
               <span className="text-slate-500">网络代理</span>
-              <span className="text-cyan-400 truncate max-w-[110px]">
-                {envInfo?.effectiveProxy
-                  ? envInfo.effectiveProxy.replace(/^https?:\/\//, "")
-                  : "直连"}
-              </span>
+              {envLoading && !envInfo ? (
+                <span className="text-slate-500">检测中...</span>
+              ) : (
+                <span className="text-cyan-400 truncate max-w-[110px]">
+                  {envInfo?.effectiveProxy
+                    ? envInfo.effectiveProxy.replace(/^https?:\/\//, "")
+                    : "直连"}
+                </span>
+              )}
             </div>
             {hasVisibleUpdate && updateInfo && (
               <button
@@ -440,6 +487,8 @@ export default function App() {
                 accounts={accounts}
                 sessions={sessions}
                 envInfo={envInfo}
+                loading={initialLoading}
+                sessionsLoading={sessionsLoading}
                 onRefreshAccounts={refreshAccounts}
                 onRefreshSessions={refreshSessions}
                 onToast={pushToast}
@@ -452,6 +501,7 @@ export default function App() {
                 sessions={sessions}
                 monitors={monitors}
                 config={config}
+                loading={initialLoading || sessionsLoading}
                 onRefreshSessions={refreshSessions}
                 onToast={pushToast}
                 onNavigate={setActiveTab}
@@ -481,6 +531,7 @@ export default function App() {
                 accounts={accounts}
                 sessions={sessions}
                 tunnels={tunnels}
+                loading={initialLoading}
                 onRefreshTunnels={refreshTunnels}
                 onToast={pushToast}
               />
@@ -498,6 +549,7 @@ export default function App() {
               <SettingsDiagnosticsPage
                 config={config}
                 envInfo={envInfo}
+                envLoading={envLoading}
                 versionInfo={versionInfo}
                 updateInfo={updateInfo}
                 updateProgress={updateProgress}
@@ -526,7 +578,9 @@ export default function App() {
           <span>任务: {diagnostics?.activeTasksCount ?? 0}</span>
           <span>子进程: {diagnostics?.activeChildPids.length ?? 0}</span>
           <span>隧道: {activeTunnelsCount}</span>
-          <span className="text-slate-500">v{versionInfo?.version ?? "1.0.0"}</span>
+          <span className="text-slate-500">
+            {versionInfo ? `v${versionInfo.version}` : ""}
+          </span>
         </div>
         <div className="flex items-center gap-3">
           <span className="truncate max-w-md text-slate-500">

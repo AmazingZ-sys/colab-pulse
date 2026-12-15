@@ -6,6 +6,7 @@ import {
   Download,
   ExternalLink,
   Globe,
+  Loader2,
   RefreshCw,
   Save,
   ShieldCheck,
@@ -30,6 +31,7 @@ import type {
 interface SettingsDiagnosticsPageProps {
   config: AppConfig | null;
   envInfo: CliEnvironmentInfo | null;
+  envLoading?: boolean;
   versionInfo: AppVersionInfo | null;
   updateInfo: UpdateCheckResult | null;
   updateProgress: UpdateProgressEvent | null;
@@ -47,6 +49,7 @@ interface SettingsDiagnosticsPageProps {
 export const SettingsDiagnosticsPage: React.FC<SettingsDiagnosticsPageProps> = ({
   config,
   envInfo,
+  envLoading = false,
   versionInfo,
   updateInfo,
   updateProgress,
@@ -182,7 +185,7 @@ export const SettingsDiagnosticsPage: React.FC<SettingsDiagnosticsPageProps> = (
               <div className="flex items-center gap-2">
                 <h2 className="text-sm font-semibold text-white">版本管理 & 自动更新</h2>
                 <span className="px-2 py-0.5 rounded-md bg-amber-500/15 text-amber-300 text-[11px] font-mono font-semibold">
-                  v{versionInfo?.version ?? "1.0.0"}
+                  {versionInfo ? `v${versionInfo.version}` : "--"}
                 </span>
                 <span className="text-[11px] font-mono text-slate-500">
                   {versionInfo ? `${versionInfo.platform} / ${versionInfo.arch}` : ""}
@@ -370,9 +373,10 @@ export const SettingsDiagnosticsPage: React.FC<SettingsDiagnosticsPageProps> = (
             <div className="flex items-center gap-1.5">
               <button
                 onClick={onRefreshEnv}
-                className="p-1.5 rounded-lg bg-slate-800 text-slate-300 hover:bg-slate-700"
+                disabled={envLoading}
+                className="p-1.5 rounded-lg bg-slate-800 text-slate-300 hover:bg-slate-700 disabled:opacity-50"
               >
-                <RefreshCw className="w-3.5 h-3.5" />
+                <RefreshCw className={`w-3.5 h-3.5 ${envLoading ? "animate-spin" : ""}`} />
               </button>
               <button
                 onClick={handleInstallCli}
@@ -389,7 +393,12 @@ export const SettingsDiagnosticsPage: React.FC<SettingsDiagnosticsPageProps> = (
             <div className="flex items-center justify-between bg-slate-950/60 px-3 py-2 rounded-lg border border-white/5">
               <span className="text-slate-400">Colab CLI</span>
               <span className="flex items-center gap-1.5">
-                {envInfo?.colabFound ? (
+                {envLoading && !envInfo ? (
+                  <>
+                    <Loader2 className="w-3.5 h-3.5 animate-spin text-amber-400" />
+                    <span className="text-slate-400">检测中...</span>
+                  </>
+                ) : envInfo?.colabFound ? (
                   <>
                     <CheckCircle2 className="w-3.5 h-3.5 text-emerald-400" />
                     <span className="text-emerald-300">v{envInfo.colabVersion ?? "?"}</span>
@@ -408,15 +417,19 @@ export const SettingsDiagnosticsPage: React.FC<SettingsDiagnosticsPageProps> = (
 
             <div className="flex items-center justify-between bg-slate-950/60 px-3 py-2 rounded-lg border border-white/5">
               <span className="text-slate-400">OpenSSH (`ssh` / `ssh-keygen`)</span>
-              <span
-                className={
-                  envInfo?.sshFound && envInfo?.sshKeygenFound
-                    ? "text-emerald-300"
-                    : "text-rose-300"
-                }
-              >
-                {envInfo?.sshFound && envInfo?.sshKeygenFound ? "✓ 已就绪" : "缺失组件"}
-              </span>
+              {envLoading && !envInfo ? (
+                <span className="text-slate-400">检测中...</span>
+              ) : (
+                <span
+                  className={
+                    envInfo?.sshFound && envInfo?.sshKeygenFound
+                      ? "text-emerald-300"
+                      : "text-rose-300"
+                  }
+                >
+                  {envInfo?.sshFound && envInfo?.sshKeygenFound ? "✓ 已就绪" : "缺失组件"}
+                </span>
+              )}
             </div>
 
             <div className="flex items-center justify-between bg-slate-950/60 px-3 py-2 rounded-lg border border-white/5">
