@@ -85,7 +85,9 @@ console.log("  - package.json");
 console.log("  - src-tauri/tauri.conf.json");
 console.log("  - src-tauri/Cargo.toml");
 console.log("  - CHANGELOG.md");
-console.log("\nNext steps to trigger 3-platform GitHub Actions release:");
-console.log(`  git add -A && git commit -m "chore(release): v${nextVersion}"`);
-console.log(`  git tag -a v${nextVersion} -m "Release v${nextVersion}"`);
-console.log(`  git push origin main --follow-tags`);
+console.log("\nNext steps to publish a 3-platform Release via GitHub Actions:");
+console.log(`  1. git add -A && git commit -m "chore(release): v${nextVersion}"`);
+console.log("  2. git push origin main");
+console.log(
+  `  3. 在 GitHub Releases 页面点击 "Draft a new release"，填写 Tag "v${nextVersion}" 并点击 "Publish release"（发布 Release 后自动触发 macOS / Windows / Linux 三端打包并上传安装包）`
+);

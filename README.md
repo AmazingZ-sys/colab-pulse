@@ -153,13 +153,13 @@ pnpm version:bump major
 pnpm version:bump 1.2.0-beta.1
 ```
 
-随后提交并推送标签即可触发 GitHub Actions 自动打包与发布：
+随后提交并推送主分支代码，再前往 GitHub 仓库的 **Releases → Draft a new release** 创建对应版本（例如 Tag `v1.0.1`）并点击 **Publish release**，即可自动触发 GitHub Actions 三端打包并将全部安装包上传到该 Release：
 
 ```bash
 git add -A
 git commit -m "chore(release): v1.0.1"
-git tag -a v1.0.1 -m "Release v1.0.1"
-git push origin main --follow-tags
+git push origin main
+# 然后在 GitHub Releases 页面发布 v1.0.1（或使用 gh release create v1.0.1 --generate-notes）
 ```
 
 ### 3. 开启签名自动更新（GitHub Secrets 配置）
@@ -209,7 +209,7 @@ pnpm tauri:build:linux  # Linux (.deb + .rpm + .AppImage)
 仓库已内置两条自动化工作流：
 
 1. **[CI 检查工作流](.github/workflows/ci.yml)**：每次 push / PR 到 `main` 自动执行前端构建，并在 Ubuntu、Windows、macOS 三端运行 `cargo test`。
-2. **[三端发布工作流](.github/workflows/release.yml)**：推送 `v*` 标签或在 GitHub Actions 页面点击 **Run workflow** 手动触发，自动并行构建并发布全部三端产物：
+2. **[三端发布工作流](.github/workflows/release.yml)**：**仅在发布 GitHub Release（`release: published`）时触发**（日常 `git push` 代码或推送 tag 不会触发打包；另保留 `workflow_dispatch` 手动触发入口）。发布 Release 后自动并行构建全部三端（4 个目标）安装包并自动回传至该 Release：
    - **macOS Apple Silicon (`aarch64-apple-darwin`)**：`.dmg` + `.app`（+ 签名 `.app.tar.gz`）
    - **macOS Intel (`x86_64-apple-darwin`)**：`.dmg` + `.app`（+ 签名 `.app.tar.gz`）
    - **Windows x64 (`x86_64-pc-windows-msvc`)**：`.msi` + NSIS `-setup.exe`

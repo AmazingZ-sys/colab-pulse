@@ -1,18 +1,17 @@
 name: Release (macOS / Windows / Linux 3-Platform Build)
 
 on:
-  push:
-    tags:
-      - "v*"
+  release:
+    types: [published]
   workflow_dispatch:
     inputs:
       release_draft:
-        description: "Publish as Draft Release (recommended before review)"
+        description: "Publish as Draft Release (workflow_dispatch only)"
         required: false
-        default: false
+        default: true
         type: boolean
       prerelease:
-        description: "Mark as Pre-release"
+        description: "Mark as Pre-release (workflow_dispatch only)"
         required: false
         default: false
         type: boolean
@@ -94,13 +93,31 @@ jobs:
         run: |
           if [ "$HAS_SIGNING_KEY" = "true" ]; then
             echo "extra_args=--config src-tauri/tauri.updater.conf.json" >> "$GITHUB_OUTPUT"
+            echo "include_updater_json=true" >> "$GITHUB_OUTPUT"
             echo "Updater signing enabled: will generate signed artifacts and latest.json"
           else
             echo "extra_args=" >> "$GITHUB_OUTPUT"
+            echo "include_updater_json=false" >> "$GITHUB_OUTPUT"
             echo "TAURI_SIGNING_PRIVATE_KEY secret not set: building unsigned 3-platform installers"
           fi
 
-      - name: Build and upload Tauri release bundles
+      - name: Build and upload assets to published GitHub Release
+        if: github.event_name == 'release'
+        uses: tauri-apps/tauri-action@v0
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
+          TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
+          CI: true
+        with:
+          releaseId: ${{ github.event.release.id }}
+          tagName: ${{ github.event.release.tag_name }}
+          includeUpdaterJson: ${{ steps.updater_cfg.outputs.include_updater_json == 'true' }}
+          retryAttempts: 3
+          args: ${{ matrix.args }} ${{ steps.updater_cfg.outputs.extra_args }}
+
+      - name: Build and create GitHub Release (manual workflow_dispatch)
+        if: github.event_name == 'workflow_dispatch'
         uses: tauri-apps/tauri-action@v0
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
@@ -118,8 +135,8 @@ jobs:
             - **macOS (Intel)**：`ColabPulse___VERSION___x64.dmg`
             - **Windows (x64)**：`ColabPulse___VERSION___x64-setup.exe`（NSIS 安装包）或 `.msi`
             - **Linux (x64)**：`.AppImage` / `.deb` / `.rpm`
-
-            > 如已配置 `TAURI_SIGNING_PRIVATE_KEY`，本 Release 同时包含 `latest.json` 与签名更新包，支持应用内一键自动更新与重启。
           releaseDraft: ${{ github.event.inputs.release_draft == 'true' }}
           prerelease: ${{ github.event.inputs.prerelease == 'true' }}
+          includeUpdaterJson: ${{ steps.updater_cfg.outputs.include_updater_json == 'true' }}
+          retryAttempts: 3
           args: ${{ matrix.args }} ${{ steps.updater_cfg.outputs.extra_args }}
