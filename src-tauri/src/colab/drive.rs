@@ -482,6 +482,152 @@ pub fn cancel_drive_mount(state: &Arc<AppState>, mount_id: &str) -> Result<(), S
     Ok(())
 }
 
+/// Find the most recent in-progress Google Drive mount task for `(account_id, session_name)`.
+pub fn find_active_drive_mount_id(
+    state: &AppState,
+    account_id: &str,
+    session_name: &str,
+) -> Option<String> {
+    state
+        .drive_mounts
+        .lock()
+        .ok()?
+        .values()
+        .filter(|m| {
+            m.account_id == account_id
+                && m.session_name == session_name
+                && matches!(
+                    m.status,
+                    DriveMountStatus::Checking
+                        | DriveMountStatus::Starting
+                        | DriveMountStatus::AwaitingBrowserAuth
+                        | DriveMountStatus::Propagating
+                )
+        })
+        .max_by(|a, b| a.updated_at.cmp(&b.updated_at))
+        .map(|m| m.mount_id.clone())
+}
+
+/// Wait until Google Drive mount finishes (`Mounted`) before running Drive-dependent startup scripts.
+/// Supports cancellation via `cancel` so app exit or session stop cleanly aborts waiting.
+pub async fn wait_for_drive_mount_ready(
+    app: &AppHandle,
+    state: &Arc<AppState>,
+    mount_id: Option<&str>,
+    account_id: &str,
+    session_name: &str,
+    mount_path: &str,
+    timeout_sec: u64,
+    cancel: Option<&CancellationToken>,
+) -> Result<bool, String> {
+    let account = state.find_account(account_id)?;
+    let target_path = if mount_path.trim().is_empty() {
+        "/content/drive"
+    } else {
+        mount_path.trim()
+    };
+
+    // If no mount task is being tracked, do a quick direct check on the VM.
+    let Some(mid) = mount_id else {
+        return check_drive_mounted(state, &account, session_name, target_path).await;
+    };
+
+    state.push_log(
+        Some(app),
+        "info",
+        "lifecycle",
+        format!("等待会话 {session_name} 的 Google Drive 挂载完成再执行开机恢复..."),
+    );
+
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(timeout_sec.clamp(30, 600));
+    let mut last_logged_status: Option<DriveMountStatus> = None;
+
+    loop {
+        if let Some(tok) = cancel {
+            if tok.is_cancelled() {
+                return Err("已取消等待 Google Drive 挂载".to_string());
+            }
+        }
+
+        let current_state = state
+            .drive_mounts
+            .lock()
+            .ok()
+            .and_then(|m| m.get(mid).cloned());
+
+        match current_state {
+            Some(st) => match st.status {
+                DriveMountStatus::Mounted => {
+                    state.push_log(
+                        Some(app),
+                        "success",
+                        "lifecycle",
+                        format!("会话 {session_name} Google Drive 已就绪 ({target_path}/MyDrive)"),
+                    );
+                    return Ok(true);
+                }
+                DriveMountStatus::Failed => {
+                    return Err(format!("Google Drive 挂载失败，已中止开机恢复：{}", st.message));
+                }
+                DriveMountStatus::Cancelled => {
+                    return Err("Google Drive 挂载已取消，已中止开机恢复".to_string());
+                }
+                status @ (DriveMountStatus::Idle
+                | DriveMountStatus::Checking
+                | DriveMountStatus::Starting
+                | DriveMountStatus::AwaitingBrowserAuth
+                | DriveMountStatus::Propagating) => {
+                    if last_logged_status.as_ref() != Some(&status) {
+                        if matches!(status, DriveMountStatus::AwaitingBrowserAuth) {
+                            state.push_log(
+                                Some(app),
+                                "info",
+                                "lifecycle",
+                                format!(
+                                    "开机流程已暂停等待：请在浏览器中使用 {} 完成 Drive 授权，完成后自动继续",
+                                    account.email
+                                ),
+                            );
+                        }
+                        last_logged_status = Some(status);
+                    }
+                }
+            },
+            None => {
+                // Fallback if mount entry was evicted from history map
+                if check_drive_mounted(state, &account, session_name, target_path)
+                    .await
+                    .unwrap_or(false)
+                {
+                    return Ok(true);
+                }
+            }
+        }
+
+        if tokio::time::Instant::now() >= deadline {
+            if check_drive_mounted(state, &account, session_name, target_path)
+                .await
+                .unwrap_or(false)
+            {
+                return Ok(true);
+            }
+            return Err(format!(
+                "等待 Google Drive 挂载超时 ({}s)，请在完成挂载后前往「开/关机命令」手动试跑开机脚本",
+                timeout_sec
+            ));
+        }
+
+        if let Some(tok) = cancel {
+            tokio::select! {
+                _ = tok.cancelled() => return Err("已取消等待 Google Drive 挂载".to_string()),
+                _ = tokio::time::sleep(Duration::from_secs(2)) => {}
+            }
+        } else {
+            tokio::time::sleep(Duration::from_secs(2)).await;
+        }
+    }
+}
+
 fn cleanup_drive_control(state: &AppState, mount_id: &str) {
     if let Ok(mut m) = state.drive_controls.lock() {
         m.remove(mount_id);

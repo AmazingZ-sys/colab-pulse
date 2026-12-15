@@ -3,8 +3,10 @@ use std::time::Duration;
 
 use tauri::AppHandle;
 use tokio::process::Command;
+use tokio_util::sync::CancellationToken;
 
-use crate::colab::cli::run_colab_for_account;
+use crate::colab::cli::{check_drive_mounted, run_colab_for_account};
+use crate::colab::drive::{find_active_drive_mount_id, wait_for_drive_mount_ready};
 use crate::colab::models::{
     ExecResult, LifecyclePreset, DEFAULT_SHUTDOWN_COMMAND, DEFAULT_STARTUP_COMMAND,
 };
@@ -209,6 +211,18 @@ pub async fn run_remote_shell_script(
     script: &str,
     timeout_sec: u64,
 ) -> Result<ExecResult, String> {
+    run_remote_shell_script_cancellable(state, account_id, session_name, script, timeout_sec, None)
+        .await
+}
+
+pub async fn run_remote_shell_script_cancellable(
+    state: &Arc<AppState>,
+    account_id: &str,
+    session_name: &str,
+    script: &str,
+    timeout_sec: u64,
+    cancel: Option<&CancellationToken>,
+) -> Result<ExecResult, String> {
     let account = state.find_account(account_id)?;
     let encoded = base64_encode(script.as_bytes());
     let timeout = timeout_sec.clamp(10, 600);
@@ -243,7 +257,7 @@ print(f"__COLABPULSE_RC__={{rc}}", flush=True)
         &["exec", "-s", session_name, "--timeout", &timeout.to_string()],
         Some(py_wrapper.as_bytes()),
         cli_timeout,
-        None,
+        cancel.cloned(),
     )
     .await?;
 
@@ -263,6 +277,239 @@ print(f"__COLABPULSE_RC__={{rc}}", flush=True)
     Ok(res)
 }
 
+#[derive(Debug, Clone, Default)]
+pub struct StartupOptions {
+    pub custom_override: Option<String>,
+    pub drive_mount_id: Option<String>,
+    pub drive_mount_path: Option<String>,
+    pub wait_for_drive: bool,
+    pub cancel: Option<CancellationToken>,
+}
+
+/// Extract `SYNC_MARKER=<id>` emitted by local pre-boot push scripts (e.g., `sync_toonflow_drive.sh push`).
+pub fn extract_sync_marker(text: &str) -> Option<String> {
+    for line in text.lines() {
+        if let Some(val) = line.trim().strip_prefix("SYNC_MARKER=") {
+            let trimmed = val.trim();
+            if !trimmed.is_empty() {
+                return Some(trimmed.to_string());
+            }
+        }
+    }
+    None
+}
+
+/// Parse `REMOTE_CHECK=<STATE>|<CUR_MARKER>|<DETAIL>` emitted by the VM-side DriveFS sync probe.
+pub fn parse_remote_sync_check_line(stdout: &str) -> Option<(String, String, String)> {
+    for line in stdout.lines() {
+        if let Some(rest) = line.trim().strip_prefix("REMOTE_CHECK=") {
+            let mut parts = rest.splitn(3, '|');
+            let state = parts.next().unwrap_or("").trim().to_string();
+            let marker = parts.next().unwrap_or("").trim().to_string();
+            let detail = parts.next().unwrap_or("").trim().to_string();
+            if !state.is_empty() {
+                return Some((state, marker, detail));
+            }
+        }
+    }
+    None
+}
+
+/// Poll Colab VM DriveFS using the current account's isolated credentials until
+/// `<mount_path>/MyDrive/Toonflow_Storage/.sync_meta.json` matches `expected_marker` and all
+/// reported `recent_files` / `file_count` / `total_bytes` are visible on DriveFS.
+/// Resolves Google Drive shortcuts (`os.path.realpath` + `followlinks=True`), so shared-folder
+/// shortcuts across multi-account setups work identically to the primary account.
+pub async fn wait_for_remote_sync_marker(
+    app: &AppHandle,
+    state: &Arc<AppState>,
+    account_id: &str,
+    session_name: &str,
+    drive_mount_path: &str,
+    expected_marker: &str,
+    timeout_sec: u64,
+    cancel: Option<&CancellationToken>,
+) -> Result<String, String> {
+    let account = state.find_account(account_id)?;
+    let mount_path = if drive_mount_path.trim().is_empty() {
+        "/content/drive"
+    } else {
+        drive_mount_path.trim()
+    };
+    let mount_json = serde_json::to_string(mount_path).map_err(|e| e.to_string())?;
+    let marker_json = serde_json::to_string(expected_marker).map_err(|e| e.to_string())?;
+
+    let py_probe = format!(
+        r#"import json, os
+
+mount_path = {mount_json}
+expected = {marker_json}
+raw_root = os.path.join(mount_path, "MyDrive", "Toonflow_Storage")
+drive_root = os.path.realpath(raw_root) if os.path.exists(raw_root) else raw_root
+meta_path = os.path.join(drive_root, ".sync_meta.json")
+
+if not os.path.isdir(drive_root):
+    print("REMOTE_CHECK=NO_DIR||" + raw_root)
+elif not os.path.isfile(meta_path):
+    print("REMOTE_CHECK=NO_META||" + meta_path)
+else:
+    try:
+        with open(meta_path, encoding="utf-8") as f:
+            meta = json.load(f)
+        cur = str(meta.get("marker_id", ""))
+        if cur != expected:
+            print(f"REMOTE_CHECK=WAIT_MARKER|{{cur}}|")
+        else:
+            recent = meta.get("recent_files")
+            exp_files = int(meta.get("file_count", 0))
+            exp_bytes = int(meta.get("total_bytes", 0))
+            ready = True
+            detail = f"files={{exp_files}},bytes={{exp_bytes}}"
+            if isinstance(recent, list):
+                missing_recent = 0
+                for item in recent:
+                    rel = item.get("rel", "")
+                    size = int(item.get("size", -1))
+                    full = os.path.join(drive_root, rel)
+                    try:
+                        if os.path.getsize(full) != size:
+                            missing_recent += 1
+                    except OSError:
+                        missing_recent += 1
+                got_files = 0
+                got_bytes = 0
+                for sub in ("workspaces", "assets"):
+                    sub_dir = os.path.join(drive_root, sub)
+                    if not os.path.isdir(sub_dir):
+                        continue
+                    for root, dirs, files in os.walk(sub_dir, followlinks=True):
+                        dirs[:] = [
+                            d for d in dirs
+                            if d not in {{".Trash", ".DS_Store"}} and not d.startswith(".Trash-")
+                        ]
+                        for name in files:
+                            if (
+                                name == ".DS_Store"
+                                or name.startswith("._")
+                                or ".tmp." in name
+                                or (name.startswith(".write-") and name.endswith(".tmp"))
+                                or name.endswith(".tmp")
+                            ):
+                                continue
+                            try:
+                                got_bytes += os.path.getsize(os.path.join(root, name))
+                                got_files += 1
+                            except OSError:
+                                pass
+                if missing_recent > 0 or got_files < exp_files or got_bytes < exp_bytes:
+                    ready = False
+                    detail = f"have {{got_files}}/{{exp_files}} files, {{got_bytes}}/{{exp_bytes}} bytes, missing {{missing_recent}} recent"
+            print(f"REMOTE_CHECK={{'READY' if ready else 'WAIT_FILES'}}|{{cur}}|{{detail}}")
+    except Exception as e:
+        print(f"REMOTE_CHECK=BAD_META||{{e}}")
+"#
+    );
+
+    let effective_timeout = timeout_sec.clamp(60, 360);
+    let short_marker: String = expected_marker.chars().take(12).collect();
+    state.push_log(
+        Some(app),
+        "info",
+        "lifecycle",
+        format!(
+            "[{}] 等待远端 DriveFS 接收本机推送的 Toonflow 数据 (marker={}..., 超时 {}s)...",
+            account.email, short_marker, effective_timeout
+        ),
+    );
+
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(effective_timeout);
+    let mut last_state = String::new();
+    let mut last_marker = String::new();
+    let mut last_detail = String::new();
+
+    loop {
+        if let Some(tok) = cancel {
+            if tok.is_cancelled() {
+                return Err("已取消等待远端 DriveFS 同步校验".to_string());
+            }
+        }
+
+        if let Ok(probe_res) = run_colab_for_account(
+            state,
+            &account,
+            &["exec", "-s", session_name, "--timeout", "25"],
+            Some(py_probe.as_bytes()),
+            35,
+            cancel.cloned(),
+        )
+        .await
+        {
+            if let Some((st, cur_m, detail)) = parse_remote_sync_check_line(&probe_res.stdout) {
+                if st == "READY" {
+                    let msg = format!(
+                        "远端 Colab DriveFS 已确认同步落盘 (marker={expected_marker}, {detail})"
+                    );
+                    state.push_log(
+                        Some(app),
+                        "success",
+                        "lifecycle",
+                        format!("[{}] {}", account.email, msg),
+                    );
+                    return Ok(msg);
+                }
+
+                let changed = st != last_state || detail != last_detail;
+                if changed {
+                    let hint = match st.as_str() {
+                        "NO_DIR" => format!("暂未看到云盘目录 ({detail})，等待 DriveFS 刷新快捷方式..."),
+                        "NO_META" => "暂未看到 .sync_meta.json，等待本机 Google Drive 上传...".to_string(),
+                        "WAIT_MARKER" => format!(
+                            "远端仍为旧同步标记 ({})，等待本机 Google Drive 桌面端同步至云端...",
+                            if cur_m.is_empty() {
+                                "none"
+                            } else {
+                                &cur_m[..cur_m.len().min(12)]
+                            }
+                        ),
+                        "WAIT_FILES" => format!("已收到新同步标记，正在等待文件全部落盘 ({detail})..."),
+                        _ => format!("等待远端校验 ({st}: {detail})..."),
+                    };
+                    state.push_log(
+                        Some(app),
+                        "info",
+                        "lifecycle",
+                        format!("[{}] {}", account.email, hint),
+                    );
+                }
+                last_state = st;
+                last_marker = cur_m;
+                last_detail = detail;
+            }
+        }
+
+        if tokio::time::Instant::now() >= deadline {
+            let err_msg = format!(
+                "等待远端 Colab DriveFS 同步本机 Toonflow 数据超时 ({}s，状态={}，远端标记={}，详情={})。请检查本机 Google Drive 桌面端是否正在上传同步，同步完成后可在「开/关机命令」手动试跑开机脚本。",
+                effective_timeout,
+                if last_state.is_empty() { "UNKNOWN" } else { &last_state },
+                if last_marker.is_empty() { "NONE" } else { &last_marker },
+                if last_detail.is_empty() { "none" } else { &last_detail }
+            );
+            state.push_log(Some(app), "error", "lifecycle", &err_msg);
+            return Err(err_msg);
+        }
+
+        if let Some(tok) = cancel {
+            tokio::select! {
+                _ = tok.cancelled() => return Err("已取消等待远端 DriveFS 同步校验".to_string()),
+                _ = tokio::time::sleep(Duration::from_secs(4)) => {}
+            }
+        } else {
+            tokio::time::sleep(Duration::from_secs(4)).await;
+        }
+    }
+}
+
 /// Run the configured startup command (plus optional local pre-boot hook) for a session.
 pub async fn execute_startup_command(
     app: &AppHandle,
@@ -272,13 +519,55 @@ pub async fn execute_startup_command(
     custom_override: Option<String>,
 ) -> Result<ExecResult, String> {
     let cfg = state.get_config();
+    let active_mount = find_active_drive_mount_id(state, account_id, session_name);
+    execute_startup_command_with_options(
+        app,
+        state,
+        account_id,
+        session_name,
+        StartupOptions {
+            custom_override,
+            wait_for_drive: active_mount.is_some() && cfg.wait_drive_before_startup,
+            drive_mount_id: active_mount,
+            drive_mount_path: None,
+            cancel: None,
+        },
+    )
+    .await
+}
+
+/// Full startup pipeline:
+/// 1. Run `local_pre_boot_command` immediately (e.g., `sync_toonflow_drive.sh push`) so Google Drive
+///    Desktop starts uploading while the user authorizes Drive OAuth in the browser; extract `SYNC_MARKER`.
+/// 2. If `wait_for_drive` is set, block until Google Drive finishes mounting on the Colab VM.
+/// 3. If a `SYNC_MARKER` was emitted and Drive is mounted, poll the Colab VM DriveFS (using the
+///    current account's isolated credentials, following shared-folder shortcuts) until `marker_id`
+///    and all pushed files are confirmed visible on the VM.
+/// 4. Run the remote VM startup command (`restore_all.sh` etc.).
+pub async fn execute_startup_command_with_options(
+    app: &AppHandle,
+    state: &Arc<AppState>,
+    account_id: &str,
+    session_name: &str,
+    options: StartupOptions,
+) -> Result<ExecResult, String> {
+    let cfg = state.get_config();
     let account = state.find_account(account_id)?;
-    let script = custom_override
+    let script = options
+        .custom_override
         .filter(|s| !s.trim().is_empty())
         .unwrap_or_else(|| resolve_startup_command(state, account_id));
     let timeout = cfg.lifecycle_timeout_sec;
+    let mount_path = options
+        .drive_mount_path
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or_else(|| "/content/drive".to_string());
+    let cancel_ref = options.cancel.as_ref();
 
-    let mut local_out = String::new();
+    let mut sections: Vec<String> = Vec::new();
+    let mut sync_marker: Option<String> = None;
+
+    // Stage 1: Run local pre-boot push hook FIRST (overlaps upload latency with browser Drive OAuth)
     if cfg.enable_local_hooks && !cfg.local_pre_boot_command.trim().is_empty() {
         state.push_log(
             Some(app),
@@ -286,7 +575,7 @@ pub async fn execute_startup_command(
             "lifecycle",
             format!("执行本机开机前置命令 ({session_name})..."),
         );
-        if let Ok(lr) = run_local_shell_script(
+        match run_local_shell_script(
             state,
             &cfg.local_pre_boot_command,
             &[
@@ -297,12 +586,121 @@ pub async fn execute_startup_command(
         )
         .await
         {
-            local_out = format!("{}\n{}", lr.stdout.trim(), lr.stderr.trim())
-                .trim()
-                .to_string();
+            Ok(lr) => {
+                sync_marker = extract_sync_marker(&lr.stdout);
+                let combined = format!("{}\n{}", lr.stdout.trim(), lr.stderr.trim())
+                    .trim()
+                    .to_string();
+                if !combined.is_empty() {
+                    sections.push(format!("--- 本机开机前置输出 ---\n{combined}"));
+                }
+                if lr.exit_code != 0 {
+                    state.push_log(
+                        Some(app),
+                        "warn",
+                        "lifecycle",
+                        format!(
+                            "本机开机前置命令返回非零退出码 {}，将继续后续流程",
+                            lr.exit_code
+                        ),
+                    );
+                } else if let Some(ref marker) = sync_marker {
+                    let short: String = marker.chars().take(12).collect();
+                    state.push_log(
+                        Some(app),
+                        "success",
+                        "lifecycle",
+                        format!("本机开机推送完成，已捕获 SYNC_MARKER={short}..."),
+                    );
+                }
+            }
+            Err(e) => {
+                state.push_log(
+                    Some(app),
+                    "warn",
+                    "lifecycle",
+                    format!("本机开机前置命令执行异常：{e}"),
+                );
+                sections.push(format!("--- 本机开机前置异常 ---\n{e}"));
+            }
         }
     }
 
+    if let Some(tok) = cancel_ref {
+        if tok.is_cancelled() {
+            return Err("开机流程已取消".to_string());
+        }
+    }
+
+    // Stage 2: Wait for Google Drive mount to finish before touching /content/drive/MyDrive
+    let mut drive_confirmed_mounted = false;
+    if options.wait_for_drive {
+        let mount_id = options
+            .drive_mount_id
+            .clone()
+            .or_else(|| find_active_drive_mount_id(state, account_id, session_name));
+        let mounted = wait_for_drive_mount_ready(
+            app,
+            state,
+            mount_id.as_deref(),
+            account_id,
+            session_name,
+            &mount_path,
+            480,
+            cancel_ref,
+        )
+        .await?;
+        drive_confirmed_mounted = mounted;
+        if !mounted {
+            let msg = format!(
+                "会话 {session_name} 尚未挂载 Google Drive ({mount_path}/MyDrive)，已跳过依赖 Drive 的开机脚本"
+            );
+            state.push_log(Some(app), "warn", "lifecycle", &msg);
+            return Err(msg);
+        }
+    }
+
+    // Stage 3: If local push emitted SYNC_MARKER, verify remote Colab DriveFS received it
+    if let Some(ref marker) = sync_marker {
+        let can_verify = if drive_confirmed_mounted {
+            true
+        } else {
+            check_drive_mounted(state, &account, session_name, &mount_path)
+                .await
+                .unwrap_or(false)
+        };
+        if can_verify {
+            let verify_summary = wait_for_remote_sync_marker(
+                app,
+                state,
+                account_id,
+                session_name,
+                &mount_path,
+                marker,
+                timeout.max(180),
+                cancel_ref,
+            )
+            .await?;
+            sections.push(format!("--- 远端 DriveFS 同步校验 ---\n{verify_summary}"));
+        } else {
+            state.push_log(
+                Some(app),
+                "warn",
+                "lifecycle",
+                format!(
+                    "检测到 SYNC_MARKER，但会话 {session_name} 尚未挂载 {mount_path}/MyDrive，跳过远端 DriveFS 同步等待"
+                ),
+            );
+        }
+    }
+
+    if let Some(tok) = cancel_ref {
+        if tok.is_cancelled() {
+            return Err("开机流程已取消".to_string());
+        }
+    }
+
+    // Stage 4: Execute remote VM startup script
     state.push_log(
         Some(app),
         "info",
@@ -310,13 +708,18 @@ pub async fn execute_startup_command(
         format!("正在会话 {session_name} 上执行远端开机终端命令..."),
     );
 
-    let mut res = run_remote_shell_script(state, account_id, session_name, &script, timeout).await?;
-    if !local_out.is_empty() {
-        res.stdout = format!(
-            "--- 本机开机前置输出 ---\n{}\n--- 远端 VM 开机输出 ---\n{}",
-            local_out,
-            res.stdout.trim()
-        );
+    let mut res = run_remote_shell_script_cancellable(
+        state,
+        account_id,
+        session_name,
+        &script,
+        timeout,
+        cancel_ref,
+    )
+    .await?;
+    sections.push(format!("--- 远端 VM 开机输出 ---\n{}", res.stdout.trim()));
+    if sections.len() > 1 {
+        res.stdout = sections.join("\n\n");
     }
     if res.exit_code == 0 {
         state.push_log(
@@ -459,6 +862,14 @@ pub async fn graceful_stop_session(
         }
     }
 
+    // Cancel any lingering post-boot startup or Drive mount tasks for this session
+    state
+        .tasks
+        .cancel(&format!("startup:{account_id}::{session_name}"));
+    state
+        .tasks
+        .cancel(&format!("drive:{account_id}::{session_name}"));
+
     // Stop active telemetry monitor & purge its buffer to free RAM
     let mon_key = format!("monitor:{account_id}::{session_name}");
     state.tasks.cancel(&mon_key);
@@ -553,4 +964,43 @@ pub fn base64_encode(input: &[u8]) -> String {
         }
     }
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_extract_sync_marker() {
+        let out = "[sync] push workspaces\nSYNC_MARKER=abcdef0123456789\n[sync] Wrote .sync_meta.json\n";
+        assert_eq!(
+            extract_sync_marker(out),
+            Some("abcdef0123456789".to_string())
+        );
+        assert_eq!(extract_sync_marker("no marker here"), None);
+        assert_eq!(extract_sync_marker("SYNC_MARKER=   "), None);
+    }
+
+    #[test]
+    fn test_parse_remote_sync_check_line() {
+        let out = "some banner\nREMOTE_CHECK=READY|abc123|files=42,bytes=9999\n";
+        assert_eq!(
+            parse_remote_sync_check_line(out),
+            Some((
+                "READY".to_string(),
+                "abc123".to_string(),
+                "files=42,bytes=9999".to_string()
+            ))
+        );
+        let wait = "REMOTE_CHECK=WAIT_FILES|abc123|have 10/42 files, 100/9999 bytes, missing 2 recent";
+        assert_eq!(
+            parse_remote_sync_check_line(wait),
+            Some((
+                "WAIT_FILES".to_string(),
+                "abc123".to_string(),
+                "have 10/42 files, 100/9999 bytes, missing 2 recent".to_string()
+            ))
+        );
+        assert_eq!(parse_remote_sync_check_line("unrelated output"), None);
+    }
 }

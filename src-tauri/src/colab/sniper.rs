@@ -8,7 +8,7 @@ use uuid::Uuid;
 
 use crate::colab::cli::{build_new_session_args, find_colab_binary, run_colab_raw};
 use crate::colab::drive::start_auto_drive_mount;
-use crate::colab::lifecycle::execute_startup_command;
+use crate::colab::lifecycle::{execute_startup_command_with_options, StartupOptions};
 use crate::colab::models::{
     SniperAttemptLog, SniperStatus, SniperTaskConfig, SniperTaskState, TunnelConfig,
 };
@@ -200,6 +200,7 @@ pub async fn start_sniper_task(
                                 &state_bg,
                                 &account.id,
                                 &st.config,
+                                &cancel_bg,
                             )
                             .await;
 
@@ -339,29 +340,24 @@ async fn run_post_snipe_hooks(
     state: &Arc<AppState>,
     account_id: &str,
     config: &SniperTaskConfig,
+    cancel: &CancellationToken,
 ) {
-    if config.auto_mount_drive {
-        let _ = start_auto_drive_mount(
+    let drive_mount_id = if config.auto_mount_drive {
+        start_auto_drive_mount(
             app.clone(),
             state.clone(),
             account_id.to_string(),
             config.session_name.clone(),
             Some(config.drive_mount_path.clone()),
         )
-        .await;
-    }
+        .await
+        .ok()
+        .map(|m| m.mount_id)
+    } else {
+        None
+    };
 
-    if config.auto_run_startup {
-        let _ = execute_startup_command(
-            app,
-            state,
-            account_id,
-            &config.session_name,
-            None,
-        )
-        .await;
-    }
-
+    // Start SSH tunnel right away so ports are ready as soon as remote services boot
     if config.auto_start_tunnel && !config.tunnel_ports.is_empty() {
         let tunnel_cfg = TunnelConfig {
             id: format!("tun_{}_{}", account_id, config.session_name),
@@ -377,6 +373,32 @@ async fn run_post_snipe_hooks(
         };
         if upsert_tunnel_config(state, tunnel_cfg.clone()).is_ok() {
             let _ = start_tunnel(app.clone(), state.clone(), tunnel_cfg.id).await;
+        }
+    }
+
+    if config.auto_run_startup {
+        let wait_drive = config.auto_mount_drive && state.get_config().wait_drive_before_startup;
+        if let Err(e) = execute_startup_command_with_options(
+            app,
+            state,
+            account_id,
+            &config.session_name,
+            StartupOptions {
+                custom_override: None,
+                drive_mount_id,
+                drive_mount_path: Some(config.drive_mount_path.clone()),
+                wait_for_drive: wait_drive,
+                cancel: Some(cancel.clone()),
+            },
+        )
+        .await
+        {
+            state.push_log(
+                Some(app),
+                "error",
+                "lifecycle",
+                format!("抢机后自动开机同步/恢复未完成（{}）：{e}", config.session_name),
+            );
         }
     }
 }

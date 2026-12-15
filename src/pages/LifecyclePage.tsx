@@ -288,6 +288,17 @@ export const LifecyclePage: React.FC<LifecyclePageProps> = ({
           <label className="inline-flex items-center gap-1.5 cursor-pointer">
             <input
               type="checkbox"
+              checked={draft.waitDriveBeforeStartup}
+              onChange={(e) =>
+                setDraft({ ...draft, waitDriveBeforeStartup: e.target.checked })
+              }
+              className="accent-cyan-400"
+            />
+            等待 Drive 挂载完成后再开机恢复
+          </label>
+          <label className="inline-flex items-center gap-1.5 cursor-pointer">
+            <input
+              type="checkbox"
               checked={draft.autoRunShutdownBeforeStop}
               onChange={(e) =>
                 setDraft({ ...draft, autoRunShutdownBeforeStop: e.target.checked })
@@ -394,7 +405,7 @@ export const LifecyclePage: React.FC<LifecyclePageProps> = ({
               本机双端联动命令（macOS / Linux Bash / Windows PowerShell）
             </div>
             <p className="text-[11px] text-slate-400 mt-0.5">
-              在开机/关机流程中自动联动本机脚本（如 <code className="text-cyan-300">sync_toonflow_drive.sh push / wait-local / pull</code>），支持环境变量 <code className="text-amber-300">$COLAB_BACKUP_MARKER</code>、<code className="text-amber-300">$COLAB_SESSION</code>
+              在开机/关机流程中自动联动本机脚本（如 <code className="text-cyan-300">sync_toonflow_drive.sh push / wait-local / pull</code>）。若开机前置输出含 <code className="text-emerald-300">SYNC_MARKER=...</code>，后端会自动用当前账号轮询远端 DriveFS 确认最新文件落盘后再执行恢复（主/副号共享快捷方式通用）；关机自动注入 <code className="text-amber-300">$COLAB_BACKUP_MARKER</code>、<code className="text-amber-300">$COLAB_SESSION</code>。
             </p>
           </div>
           <label className="inline-flex items-center gap-2 text-xs text-slate-200 cursor-pointer">

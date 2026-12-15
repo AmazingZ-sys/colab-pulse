@@ -3,6 +3,7 @@ mod colab;
 use std::sync::Arc;
 
 use tauri::{AppHandle, Manager, RunEvent, State};
+use tokio_util::sync::CancellationToken;
 
 use crate::colab::accounts::{
     build_manual_oauth_url, complete_manual_oauth_login, import_adc_json_account,
@@ -16,8 +17,9 @@ use crate::colab::cli::{
 };
 use crate::colab::drive::{cancel_drive_mount, confirm_drive_mount, start_auto_drive_mount};
 use crate::colab::lifecycle::{
-    builtin_lifecycle_presets, execute_startup_command, graceful_stop_session,
-    resolve_shutdown_command, run_local_shell_script, run_remote_shell_script,
+    builtin_lifecycle_presets, execute_startup_command, execute_startup_command_with_options,
+    graceful_stop_session, resolve_shutdown_command, run_local_shell_script,
+    run_remote_shell_script, StartupOptions,
 };
 use crate::colab::models::{
     AccountProfile, AppConfig, AppDiagnostics, AppVersionInfo, BackupProfile, CliEnvironmentInfo,
@@ -384,25 +386,59 @@ async fn create_session(
     );
 
     // Optional post-boot pipeline
-    if request.auto_mount_drive {
-        let _ = start_auto_drive_mount(
+    let drive_mount_id = if request.auto_mount_drive {
+        start_auto_drive_mount(
             app.clone(),
             state.inner().clone(),
             request.account_id.clone(),
             request.session_name.clone(),
             request.drive_mount_path.clone(),
         )
-        .await;
-    }
+        .await
+        .ok()
+        .map(|m| m.mount_id)
+    } else {
+        None
+    };
 
     if request.auto_run_startup {
         let app_c = app.clone();
         let st_c = state.inner().clone();
         let acc_id = request.account_id.clone();
         let sess = request.session_name.clone();
-        tokio::spawn(async move {
-            let _ = execute_startup_command(&app_c, &st_c, &acc_id, &sess, None).await;
+        let mount_path = request.drive_mount_path.clone();
+        let wait_drive = request.auto_mount_drive && st_c.get_config().wait_drive_before_startup;
+        let cancel = CancellationToken::new();
+        let cancel_bg = cancel.clone();
+        let task_key = format!("startup:{acc_id}::{sess}");
+        let label = format!("开机同步与恢复 ({sess})");
+        let handle = tokio::spawn(async move {
+            if let Err(e) = execute_startup_command_with_options(
+                &app_c,
+                &st_c,
+                &acc_id,
+                &sess,
+                StartupOptions {
+                    custom_override: None,
+                    drive_mount_id,
+                    drive_mount_path: mount_path,
+                    wait_for_drive: wait_drive,
+                    cancel: Some(cancel_bg),
+                },
+            )
+            .await
+            {
+                st_c.push_log(
+                    Some(&app_c),
+                    "error",
+                    "lifecycle",
+                    format!("会话 {sess} 自动开机同步/恢复未完成：{e}"),
+                );
+            }
         });
+        state
+            .tasks
+            .register_replace(task_key, label, cancel, handle.abort_handle());
     }
 
     if request.auto_start_tunnel {

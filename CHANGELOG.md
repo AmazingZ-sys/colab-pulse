@@ -4,6 +4,16 @@ All notable changes to **ColabPulse** will be documented in this file.
 
 ## [Unreleased]
 
+## [v1.0.3] - 2026-12-15
+
+### Fixed & Improved
+- **真正实现 `waitDriveBeforeStartup` 开机等待 Google Drive 挂载**：无论通过「新建机器实例」、还是「抢机轮询」抢到 GPU、或手动试跑开机命令，后端都会等待 `/content/drive/MyDrive` 完成挂载后再执行远端开机恢复脚本（不再因尚未完成浏览器 Drive 授权而被直接跳过）。同时将后台开机同步任务纳入 `TaskRegistry` 托管，关机或退出时自动取消回收，防泄露。
+- **内置多账号 `SYNC_MARKER` 远端 DriveFS 落盘校验（完美支持主/副号共享文件夹快捷方式）**：
+  - 开机前置命令（如 `sync_toonflow_drive.sh push`）会在等待浏览器 Drive 授权期间**先行执行**，让本机 Google Drive 桌面端并行上传，最大限度缩短等待时间；
+  - 后端自动捕获输出中的 `SYNC_MARKER=...`，并在挂载就绪后使用**当前开机账号的隔离凭据**轮询远端 VM 的 `/content/drive/MyDrive/Toonflow_Storage/.sync_meta.json`（自动 `realpath` 解析共享快捷方式与 `followlinks=True` 遍历），确认最新标记与文件字节数全部落盘后，再执行 `restore_all.sh`。
+- **界面优化**：在「开/关机命令」页面暴露「等待 Drive 挂载完成后再开机恢复」开关与 `SYNC_MARKER` 多账号同步说明。
+
+
 ## [v1.0.2] - 2026-12-15
 
 ### Improved
