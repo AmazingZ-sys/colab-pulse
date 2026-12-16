@@ -4,6 +4,7 @@ import {
   CheckCircle2,
   Copy,
   Loader2,
+  OctagonX,
   PlayCircle,
   Power,
   TerminalSquare,
@@ -18,6 +19,7 @@ interface LifecycleLogDrawerProps {
   runs: LifecycleRunState[];
   selectedRunId: string | null;
   onSelectRun: (runId: string) => void;
+  onForceStop?: (accountId: string, sessionName: string) => Promise<void>;
   onClose: () => void;
   onToast: (type: "info" | "success" | "error", msg: string) => void;
 }
@@ -45,11 +47,13 @@ export const LifecycleLogDrawer: React.FC<LifecycleLogDrawerProps> = ({
   runs,
   selectedRunId,
   onSelectRun,
+  onForceStop,
   onClose,
   onToast,
 }) => {
   const scrollRef = useRef<HTMLDivElement | null>(null);
   const [autoFollow, setAutoFollow] = useState(true);
+  const [forcingStop, setForcingStop] = useState(false);
 
   const activeRun = useMemo(() => {
     if (!runs.length) return null;
@@ -156,6 +160,30 @@ export const LifecycleLogDrawer: React.FC<LifecycleLogDrawerProps> = ({
           </div>
 
           <div className="flex items-center gap-2 shrink-0">
+            {activeRun && isLifecycleRunActive(activeRun) && onForceStop && (
+              <button
+                disabled={forcingStop}
+                onClick={async () => {
+                  if (
+                    !window.confirm(
+                      `确定中断当前任务并对会话 [${activeRun.sessionName}] 立即强制关机？将跳过备份直接停机止损。`
+                    )
+                  ) {
+                    return;
+                  }
+                  setForcingStop(true);
+                  try {
+                    await onForceStop(activeRun.accountId, activeRun.sessionName);
+                  } finally {
+                    setForcingStop(false);
+                  }
+                }}
+                className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg text-xs font-semibold bg-rose-600/25 text-rose-200 border border-rose-500/45 hover:bg-rose-600/40 disabled:opacity-50 transition"
+              >
+                <OctagonX className="w-3.5 h-3.5" />
+                {forcingStop ? "强制停机中..." : "打断并强制关机"}
+              </button>
+            )}
             {activeRun && (
               <button
                 onClick={handleCopy}

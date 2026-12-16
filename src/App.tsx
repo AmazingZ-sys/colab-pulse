@@ -360,6 +360,19 @@ export default function App() {
     setLogs([]);
   };
 
+  const handleForceStopFromDrawer = useCallback(
+    async (accountId: string, sessionName: string) => {
+      try {
+        await api.stopSession(accountId, sessionName, false);
+        await refreshSessions();
+        pushToast("success", `会话 ${sessionName} 已强制停机并结束计费`);
+      } catch (e) {
+        pushToast("error", String(e));
+      }
+    },
+    [refreshSessions, pushToast]
+  );
+
   const activeSnipersCount = sniperTasks.filter(
     (t) => t.status === "polling" || t.status === "post_processing"
   ).length;
@@ -664,6 +677,7 @@ export default function App() {
         runs={lifecycleRuns}
         selectedRunId={selectedRunId}
         onSelectRun={setSelectedRunId}
+        onForceStop={handleForceStopFromDrawer}
         onClose={() => setLogDrawerOpen(false)}
         onToast={pushToast}
       />

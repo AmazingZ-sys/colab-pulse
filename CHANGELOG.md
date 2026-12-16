@@ -4,6 +4,17 @@ All notable changes to **ColabPulse** will be documented in this file.
 
 ## [Unreleased]
 
+## [v1.0.6] - 2026-12-16
+
+### Added & Fixed
+- **新增「强制关机」并支持随时打断卡住的优雅关机**：
+  - 在「实例 & 监控」工具栏与实时脚本日志弹窗顶部新增独立「强制关机 / 打断并强制关机」按钮，即使优雅关机正卡在远端备份或本机同步校验中也可一键打断，立即取消关联开机/关机/挂载/监控任务与 SSH 隧道并直调 `colab stop` 停机止损。
+  - 将优雅关机任务纳入 `TaskRegistry` 可取消托管，中断时自动清理状态与子进程树。
+- **修复 Google Drive 浏览器确认授权后不自动继续挂载的问题（支持全部账号类型）**：
+  - `mint_access_token` 补齐默认系统 `colab` CLI OAuth2 账号支持（通过 `colab_cli` 所属 Python 环境从系统钥匙串自动获取并刷新 Access Token，跨 macOS / Windows / Linux 通用），此前仅对独立 ADC JSON 账号生效导致主号自动探测静默退出。
+  - 新增 `resolve_session_endpoint` 兜底解析（本地 `sessions.json` 缺失时自动回退查询 `colab sessions`），将探测间隔优化至 2 秒并在日志清晰展示探测状态，点击浏览器允许后 1~2 秒内自动发送确认信号续跑挂载，无需再手动点确认按钮。
+
+
 ## [v1.0.5] - 2026-12-16
 
 ### Fixed & Improved

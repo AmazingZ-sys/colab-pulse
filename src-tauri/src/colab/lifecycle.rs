@@ -1314,19 +1314,149 @@ pub async fn execute_startup_command_with_options(
     Ok(res)
 }
 
-/// Graceful shutdown flow:
-/// 1. Optionally runs VM shutdown command (`backup_all.sh` etc.) and extracts `BACKUP_MARKER=...`.
-/// 2. Optionally runs `local_before_stop_command` (e.g. `sync_toonflow_drive.sh wait-local`) BEFORE `colab stop`!
-///    If `abort_stop_on_shutdown_failure` is enabled and either fails, refuses to stop the VM to protect data.
-/// 3. Stops telemetry monitors & SSH tunnels for this session (preventing leaks).
-/// 4. Calls `colab stop -s <session>` to stop billing immediately.
-/// 5. Optionally runs `local_after_stop_command` (e.g. `sync_toonflow_drive.sh pull` to sync back to local Toonflow).
+/// Graceful or immediate force shutdown flow:
+/// - When `run_shutdown_script == false` (Force Stop):
+///   Immediately cancels any stuck graceful shutdown / startup / Drive mount / monitor tasks,
+///   tears down SSH tunnels, skips all remote backup & local hooks, and calls `colab stop` right away!
+/// - When `run_shutdown_script == true` (Graceful Stop):
+///   Runs inside a tracked cancellable task (`shutdown:<acc>::<sess>`) so a subsequent Force Stop
+///   can interrupt it immediately if remote backup or local Drive sync hangs.
 pub async fn graceful_stop_session(
     app: &AppHandle,
     state: &Arc<AppState>,
     account_id: &str,
     session_name: &str,
     run_shutdown_script: bool,
+) -> Result<ExecResult, String> {
+    if !run_shutdown_script {
+        return force_stop_session_impl(app, state, account_id, session_name).await;
+    }
+
+    let shutdown_key = format!("shutdown:{account_id}::{session_name}");
+    let cancel = CancellationToken::new();
+    let cancel_bg = cancel.clone();
+    let app_bg = app.clone();
+    let state_bg = state.clone();
+    let acc_bg = account_id.to_string();
+    let sess_bg = session_name.to_string();
+
+    let handle = tokio::spawn(async move {
+        graceful_stop_session_cancellable(&app_bg, &state_bg, &acc_bg, &sess_bg, &cancel_bg).await
+    });
+
+    let run_id = state.tasks.register_replace(
+        shutdown_key.clone(),
+        format!("优雅关机 ({session_name})"),
+        cancel,
+        handle.abort_handle(),
+    );
+
+    let res = match handle.await {
+        Ok(r) => r,
+        Err(_) => Err("优雅关机已被强制关机中断".to_string()),
+    };
+    state.tasks.finish(&shutdown_key, run_id);
+    res
+}
+
+async fn force_stop_session_impl(
+    app: &AppHandle,
+    state: &Arc<AppState>,
+    account_id: &str,
+    session_name: &str,
+) -> Result<ExecResult, String> {
+    let account = state.find_account(account_id)?;
+
+    // Immediately interrupt any stuck graceful shutdown, startup restore, Drive mount, or monitor!
+    state
+        .tasks
+        .cancel(&format!("shutdown:{account_id}::{session_name}"));
+    state
+        .tasks
+        .cancel(&format!("startup:{account_id}::{session_name}"));
+    state
+        .tasks
+        .cancel(&format!("drive:{account_id}::{session_name}"));
+    state
+        .tasks
+        .cancel(&format!("monitor:{account_id}::{session_name}"));
+
+    state.cancel_active_lifecycle_runs(
+        Some(app),
+        account_id,
+        session_name,
+        "已被强制关机中断",
+    );
+
+    if let Ok(mut telemetry) = state.telemetry.lock() {
+        telemetry.remove(&format!("{account_id}::{session_name}"));
+    }
+    stop_tunnels_for_session(app, state, account_id, session_name);
+
+    let mut tracker = LifecycleRunTracker::new(
+        app,
+        state,
+        LifecycleRunKind::Shutdown,
+        account_id,
+        &account.email,
+        session_name,
+        "强制关机",
+        format!("跳过备份与同步，正在强制停止会话 {session_name} 并结束计费..."),
+    );
+    tracker.set_stage(
+        LifecycleRunStage::StoppingVm,
+        "强制停止 VM",
+        format!("已中断关联任务与 SSH 隧道，直接调用 colab stop -s {session_name}..."),
+    );
+    state.push_log(
+        Some(app),
+        "warn",
+        "lifecycle",
+        format!("正在对会话 {session_name} 执行强制关机（跳过备份直接停机）..."),
+    );
+
+    let mut stop_res = run_colab_for_account(
+        state,
+        &account,
+        &["stop", "-s", session_name],
+        Some(b""),
+        35,
+        None,
+    )
+    .await?;
+
+    let out_clean = format!("{}\n{}", stop_res.stdout.trim(), stop_res.stderr.trim())
+        .trim()
+        .to_string();
+    if !out_clean.is_empty() {
+        tracker.push_line(&out_clean);
+    }
+    stop_res.stdout = format!("--- 强制停机结果 ---\n{out_clean}");
+
+    if stop_res.exit_code == 0 {
+        let msg = format!("会话 {session_name} 已强制停止并结束计费");
+        tracker.finish(LifecycleRunStage::Succeeded, "强制关机完成", &msg, Some(0));
+        state.push_log(Some(app), "success", "lifecycle", msg);
+    } else {
+        let msg = format!("强制停止会话 {session_name} 失败: {}", stop_res.stderr.trim());
+        tracker.finish(
+            LifecycleRunStage::Failed,
+            "强制停机失败",
+            &msg,
+            Some(stop_res.exit_code),
+        );
+        state.push_log(Some(app), "error", "lifecycle", msg);
+    }
+
+    Ok(stop_res)
+}
+
+async fn graceful_stop_session_cancellable(
+    app: &AppHandle,
+    state: &Arc<AppState>,
+    account_id: &str,
+    session_name: &str,
+    cancel: &CancellationToken,
 ) -> Result<ExecResult, String> {
     let cfg = state.get_config();
     let account = state.find_account(account_id)?;
@@ -1345,7 +1475,7 @@ pub async fn graceful_stop_session(
     let mut sections: Vec<String> = Vec::new();
     let mut backup_marker = String::new();
 
-    if run_shutdown_script {
+    {
         let script = resolve_shutdown_command(state, account_id);
         if !script.trim().is_empty() {
             tracker.set_stage(
@@ -1365,7 +1495,7 @@ pub async fn graceful_stop_session(
                 session_name,
                 &script,
                 cfg.lifecycle_timeout_sec,
-                None,
+                Some(cancel),
                 |_, line| tracker.push_line(line),
             )
             .await
@@ -1379,7 +1509,7 @@ pub async fn graceful_stop_session(
                     sections.push(format!("--- 远端 VM 关机命令输出 ---\n{}", out.stdout.trim()));
                     if out.exit_code != 0 && cfg.abort_stop_on_shutdown_failure {
                         let msg = format!(
-                            "远端关机命令返回错误码 {}，按安全策略已中止停机！\n{}",
+                            "远端关机命令返回错误码 {}，按安全策略已中止停机！（如需跳过备份请点「强制关机」）\n{}",
                             out.exit_code, out.stdout
                         );
                         tracker.finish(
@@ -1393,8 +1523,12 @@ pub async fn graceful_stop_session(
                     }
                 }
                 Err(e) => {
+                    if e == "Cancelled" || cancel.is_cancelled() {
+                        tracker.finish(LifecycleRunStage::Cancelled, "已中断", "优雅关机已取消", None);
+                        return Err("优雅关机已取消".to_string());
+                    }
                     if cfg.abort_stop_on_shutdown_failure {
-                        let msg = format!("远端关机命令执行异常（已中止停机）：{e}");
+                        let msg = format!("远端关机命令执行异常（已中止停机，如需跳过备份请点「强制关机」）：{e}");
                         tracker.finish(
                             LifecycleRunStage::Failed,
                             "关机备份异常（已中止停机）",
@@ -1413,6 +1547,11 @@ pub async fn graceful_stop_session(
                     );
                 }
             }
+        }
+
+        if cancel.is_cancelled() {
+            tracker.finish(LifecycleRunStage::Cancelled, "已中断", "优雅关机已取消", None);
+            return Err("优雅关机已取消".to_string());
         }
 
         // Run local before-stop verification hook (e.g. wait for Mac Google Drive Desktop BACKUP_MARKER)
@@ -1447,7 +1586,7 @@ pub async fn graceful_stop_session(
                     ("COLAB_BACKUP_MARKER", &backup_marker),
                 ],
                 cfg.lifecycle_timeout_sec.max(260),
-                None,
+                Some(cancel.clone()),
                 |_, line| tracker.push_line(line),
             )
             .await
@@ -1464,7 +1603,7 @@ pub async fn graceful_stop_session(
                     ));
                     if lr.exit_code != 0 && cfg.abort_stop_on_shutdown_failure {
                         let msg = format!(
-                            "本机落盘校验未通过 (Exit={})，已中止停机以防 Drive 缓存丢失！\n{}\n{}",
+                            "本机落盘校验未通过 (Exit={})，已中止停机以防 Drive 缓存丢失！（如需跳过请点「强制关机」）\n{}\n{}",
                             lr.exit_code, lr.stdout, lr.stderr
                         );
                         tracker.finish(
@@ -1478,8 +1617,12 @@ pub async fn graceful_stop_session(
                     }
                 }
                 Err(e) => {
+                    if e == "Cancelled" || cancel.is_cancelled() {
+                        tracker.finish(LifecycleRunStage::Cancelled, "已中断", "优雅关机已取消", None);
+                        return Err("优雅关机已取消".to_string());
+                    }
                     if cfg.abort_stop_on_shutdown_failure {
-                        let msg = format!("本机落盘校验超时或异常（已中止停机）：{e}");
+                        let msg = format!("本机落盘校验超时或异常（已中止停机，如需跳过请点「强制关机」）：{e}");
                         tracker.finish(
                             LifecycleRunStage::Failed,
                             "本机校验超时（已中止停机）",
@@ -1492,6 +1635,11 @@ pub async fn graceful_stop_session(
                 }
             }
         }
+    }
+
+    if cancel.is_cancelled() {
+        tracker.finish(LifecycleRunStage::Cancelled, "已中断", "优雅关机已取消", None);
+        return Err("优雅关机已取消".to_string());
     }
 
     // Cancel any lingering post-boot startup or Drive mount tasks for this session
@@ -1525,15 +1673,14 @@ pub async fn graceful_stop_session(
         &["stop", "-s", session_name],
         Some(b""),
         45,
-        None,
+        Some(cancel.clone()),
     )
     .await?;
     tracker.push_line(stop_res.stdout.trim());
     sections.push(format!("--- Colab 停机结果 ---\n{}", stop_res.stdout.trim()));
 
     // Run local after-stop pull hook (e.g. sync Drive back to local Toonflow workspace)
-    if run_shutdown_script
-        && stop_res.exit_code == 0
+    if stop_res.exit_code == 0
         && cfg.enable_local_hooks
         && !cfg.local_after_stop_command.trim().is_empty()
     {
@@ -1557,7 +1704,7 @@ pub async fn graceful_stop_session(
                 ("COLAB_BACKUP_MARKER", &backup_marker),
             ],
             cfg.lifecycle_timeout_sec,
-            None,
+            Some(cancel.clone()),
             |_, line| tracker.push_line(line),
         )
         .await

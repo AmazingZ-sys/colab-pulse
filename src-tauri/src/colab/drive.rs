@@ -12,7 +12,7 @@ use uuid::Uuid;
 
 use crate::colab::accounts::{mint_access_token, open_in_browser};
 use crate::colab::cli::{
-    build_colab_command, check_drive_mounted, find_colab_binary, read_session_endpoint,
+    build_colab_command, check_drive_mounted, find_colab_binary, resolve_session_endpoint,
 };
 use crate::colab::models::{AccountProfile, DriveMountState, DriveMountStatus};
 use crate::colab::process::{configure_command, kill_process_tree};
@@ -237,18 +237,30 @@ pub async fn start_auto_drive_mount(
                                     );
                                     save_and_emit(&app_bg, &state_bg, &st);
 
-                                    // Start automatic dryrun consent poller if endpoint is known!
+                                    // Start automatic dryrun consent poller (supports both DefaultOauth2 & IsolatedAdc!)
                                     if poller_handle.is_none() {
-                                        if let Some(endpoint) = read_session_endpoint(&account, &session_name) {
+                                        if let Some(endpoint) = resolve_session_endpoint(&state_bg, &account, &session_name).await {
                                             st.auto_polling_auth = true;
+                                            push_drive_log(
+                                                &mut st,
+                                                "[drive] 已开启浏览器授权自动探测（每 2 秒轮询，点击允许后自动继续挂载）...",
+                                            );
                                             save_and_emit(&app_bg, &state_bg, &st);
                                             poller_handle = Some(spawn_drive_consent_poller(
+                                                app_bg.clone(),
                                                 state_bg.clone(),
+                                                mount_id_bg.clone(),
                                                 account.clone(),
                                                 endpoint,
                                                 confirm_tx.clone(),
                                                 cancel_bg.clone(),
                                             ));
+                                        } else {
+                                            push_drive_log(
+                                                &mut st,
+                                                "[drive] 未解析到会话 endpoint，无法自动探测授权，请在浏览器授权后点击「我已完成授权，继续挂载」。",
+                                            );
+                                            save_and_emit(&app_bg, &state_bg, &st);
                                         }
                                     }
                                 }
@@ -347,26 +359,43 @@ pub async fn start_auto_drive_mount(
         .unwrap_or(initial_fallback))
 }
 
-/// Polls Colab's `credentials-propagation?dryrun=true` endpoint every 2.5s.
+/// Polls Colab's `credentials-propagation?dryrun=true` endpoint every 2s.
+/// Works for BOTH `DefaultOauth2` (OS keyring) AND `IsolatedAdc` (`credentials.json`) accounts.
 /// Once the user clicks "Allow" in their browser, `POST dryrun=true` returns `{"success": true}`,
 /// immediately signaling `confirm_tx` so `colab drivemount` resumes without manual Enter!
 fn spawn_drive_consent_poller(
+    app: AppHandle,
     state: Arc<AppState>,
+    mount_id: String,
     account: AccountProfile,
     endpoint: String,
     confirm_tx: mpsc::Sender<()>,
     cancel: CancellationToken,
 ) -> tokio::task::JoinHandle<()> {
     tokio::spawn(async move {
-        // Give user 3s before first poll
+        // Give browser 1.5s to open before first poll
         tokio::select! {
             _ = cancel.cancelled() => return,
-            _ = tokio::time::sleep(Duration::from_secs(3)) => {}
+            _ = tokio::time::sleep(Duration::from_millis(1500)) => {}
         }
 
-        let access_token = match mint_access_token(&state, &account).await {
+        let mut access_token = match mint_access_token(&state, &account).await {
             Ok(t) => t,
-            Err(_) => return,
+            Err(e) => {
+                if let Ok(mut map) = state.drive_mounts.lock() {
+                    if let Some(st) = map.get_mut(&mount_id) {
+                        st.auto_polling_auth = false;
+                        push_drive_log(
+                            st,
+                            &format!("[drive] 自动授权探测初始化失败（可手动点击确认继续）: {e}"),
+                        );
+                        let clone = st.clone();
+                        drop(map);
+                        let _ = app.emit("drive-mount-updated", &clone);
+                    }
+                }
+                return;
+            }
         };
         let (_, client) = match state.get_http_client() {
             Ok(c) => c,
@@ -385,8 +414,8 @@ fn spawn_drive_consent_poller(
             ("record", "false"),
         ];
 
-        // Poll up to 180 times (~7.5 min max), bounded and cancellable.
-        for _ in 0..180 {
+        // Poll up to 240 times (~8 min max), bounded and cancellable.
+        for _ in 0..240 {
             if cancel.is_cancelled() {
                 return;
             }
@@ -397,7 +426,11 @@ fn spawn_drive_consent_poller(
                 .send()
                 .await
             {
-                if get_resp.status().is_success() {
+                if get_resp.status().as_u16() == 401 {
+                    if let Ok(refreshed) = mint_access_token(&state, &account).await {
+                        access_token = refreshed;
+                    }
+                } else if get_resp.status().is_success() {
                     if let Ok(text) = get_resp.text().await {
                         if let Some(xsrf_token) = parse_colab_json_field(&text, "token") {
                             let form = reqwest::multipart::Form::new()
@@ -425,7 +458,7 @@ fn spawn_drive_consent_poller(
 
             tokio::select! {
                 _ = cancel.cancelled() => return,
-                _ = tokio::time::sleep(Duration::from_millis(2500)) => {}
+                _ = tokio::time::sleep(Duration::from_secs(2)) => {}
             }
         }
     })

@@ -516,6 +516,27 @@ pub fn read_session_endpoint(account: &AccountProfile, session_name: &str) -> Op
         .map(|s| s.to_string())
 }
 
+/// Resolve session endpoint: tries local `sessions.json` first, falling back to `colab sessions`.
+pub async fn resolve_session_endpoint(
+    state: &AppState,
+    account: &AccountProfile,
+    session_name: &str,
+) -> Option<String> {
+    if let Some(ep) = read_session_endpoint(account, session_name) {
+        return Some(ep);
+    }
+    let res = run_colab_for_account(state, account, &["sessions"], Some(b""), 15, None)
+        .await
+        .ok()?;
+    if res.exit_code != 0 {
+        return None;
+    }
+    parse_sessions_output(&account.id, &account.email, &res.stdout)
+        .into_iter()
+        .find(|s| s.name == session_name || s.endpoint == session_name)
+        .map(|s| s.endpoint)
+}
+
 /// Get Colab browser connect URL via `colab url -s <session>`.
 pub async fn get_session_browser_url(
     state: &AppState,

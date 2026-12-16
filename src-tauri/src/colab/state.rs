@@ -413,6 +413,42 @@ impl AppState {
         }
     }
 
+    pub fn cancel_active_lifecycle_runs(
+        &self,
+        app: Option<&AppHandle>,
+        account_id: &str,
+        session_name: &str,
+        reason: &str,
+    ) {
+        let mut updated = Vec::new();
+        let now = Utc::now().to_rfc3339();
+        if let Ok(mut runs) = self.lifecycle_runs.lock() {
+            for r in runs.iter_mut() {
+                if r.account_id == account_id
+                    && r.session_name == session_name
+                    && r.finished_at.is_none()
+                {
+                    r.stage = crate::colab::models::LifecycleRunStage::Cancelled;
+                    r.stage_label = "已中断".to_string();
+                    r.message = reason.to_string();
+                    r.updated_at = now.clone();
+                    r.finished_at = Some(now.clone());
+                    if r.logs.len() >= MAX_TASK_LOG_LINES {
+                        let drop_n = r.logs.len() - MAX_TASK_LOG_LINES + 1;
+                        r.logs.drain(0..drop_n);
+                    }
+                    r.logs.push(format!("=== [已中断] {reason} ==="));
+                    updated.push(r.clone());
+                }
+            }
+        }
+        if let Some(handle) = app {
+            for r in updated {
+                let _ = handle.emit("lifecycle-updated", &r);
+            }
+        }
+    }
+
     pub fn get_session_monitors(&self) -> Vec<SessionMonitorState> {
         self.telemetry
             .lock()

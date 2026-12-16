@@ -7,6 +7,7 @@ import {
   Loader2,
   MemoryStick,
   Network,
+  OctagonX,
   Play,
   Plus,
   Power,
@@ -78,7 +79,8 @@ export const InstancesPage: React.FC<InstancesPageProps> = ({
   // Monitor controls
   const [intervalSec, setIntervalSec] = useState<number>(config?.telemetryIntervalSec ?? 5);
   const [probing, setProbing] = useState(false);
-  const [stopping, setStopping] = useState(false);
+  const [stoppingGraceful, setStoppingGraceful] = useState(false);
+  const [stoppingForce, setStoppingForce] = useState(false);
 
   // Quick remote terminal
   const [cmdMode, setCmdMode] = useState<"bash" | "python">("bash");
@@ -169,19 +171,34 @@ export const InstancesPage: React.FC<InstancesPageProps> = ({
 
   const handleStopSession = async (withShutdownScript: boolean) => {
     if (!activeSession) return;
-    const label = withShutdownScript ? "执行关机命令并停机" : "立即强制停机";
-    if (!window.confirm(`确定对会话 [${activeSession.name}] ${label}？停机后本地临时盘将清空。`)) {
+    const confirmMsg = withShutdownScript
+      ? `确定对会话 [${activeSession.name}] 执行优雅关机（远端备份 → 本机核验 → 停机 → 回拉）？`
+      : `确定对会话 [${activeSession.name}] 立即【强制关机】？\n将中断正在执行的开机/关机脚本，跳过所有备份直接调用 colab stop 停止计费，临时盘未保存数据将丢失！`;
+    if (!window.confirm(confirmMsg)) {
       return;
     }
-    setStopping(true);
+    if (withShutdownScript) {
+      setStoppingGraceful(true);
+    } else {
+      setStoppingForce(true);
+    }
     try {
       await api.stopSession(activeSession.accountId, activeSession.name, withShutdownScript);
       await onRefreshSessions();
-      onToast("success", `会话 ${activeSession.name} 已停止并结束计费`);
+      onToast(
+        "success",
+        withShutdownScript
+          ? `会话 ${activeSession.name} 已优雅关机并结束计费`
+          : `会话 ${activeSession.name} 已强制停机并结束计费`
+      );
     } catch (e) {
       onToast("error", String(e));
     } finally {
-      setStopping(false);
+      if (withShutdownScript) {
+        setStoppingGraceful(false);
+      } else {
+        setStoppingForce(false);
+      }
     }
   };
 
@@ -677,11 +694,21 @@ export const InstancesPage: React.FC<InstancesPageProps> = ({
                   </button>
                   <button
                     onClick={() => handleStopSession(true)}
-                    disabled={stopping}
-                    className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-semibold bg-rose-500/20 text-rose-300 border border-rose-500/35 hover:bg-rose-500/30 disabled:opacity-50"
+                    disabled={stoppingGraceful || stoppingForce}
+                    title="执行关机备份、落盘核验并安全停机"
+                    className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-semibold bg-amber-500/15 text-amber-300 border border-amber-500/35 hover:bg-amber-500/25 disabled:opacity-50"
                   >
                     <Power className="w-3.5 h-3.5" />
-                    优雅关机
+                    {stoppingGraceful ? "优雅关机中..." : "优雅关机"}
+                  </button>
+                  <button
+                    onClick={() => handleStopSession(false)}
+                    disabled={stoppingForce}
+                    title="跳过备份直接中断关联任务并强制 colab stop 停机（可打断卡住的优雅关机）"
+                    className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-semibold bg-rose-600/25 text-rose-200 border border-rose-500/45 hover:bg-rose-600/40 disabled:opacity-50"
+                  >
+                    <OctagonX className="w-3.5 h-3.5" />
+                    {stoppingForce ? "强制停机中..." : "强制关机"}
                   </button>
                 </div>
               </div>

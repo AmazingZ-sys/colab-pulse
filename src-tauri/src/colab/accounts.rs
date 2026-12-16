@@ -720,45 +720,168 @@ pub async fn list_account_sessions(
     Ok(sessions)
 }
 
-/// Mint a fresh OAuth2 access token from an isolated account's `credentials.json`.
-/// Used by the Google Drive auto-mount poller to detect browser consent completion automatically.
+/// Mint a fresh OAuth2 access token for EITHER an isolated ADC account (`credentials.json`)
+/// OR the default system `colab` CLI OAuth2 account (stored in OS Keyring via `colab_cli.auth`).
+/// Used by the Google Drive auto-mount poller so browser consent completion is detected
+/// automatically on ALL account types (primary + secondary).
 pub async fn mint_access_token(
     state: &AppState,
     account: &AccountProfile,
 ) -> Result<String, String> {
-    let cred_path = account
-        .credentials_path
-        .as_ref()
-        .ok_or_else(|| "当前账号未配置独立 credentials.json（仅支持手动点击确认）".to_string())?;
-    let raw = fs::read_to_string(cred_path)
-        .map_err(|e| format!("读取 credentials.json 失败: {e}"))?;
-    let creds: AuthorizedUserFile =
-        serde_json::from_str(&raw).map_err(|e| format!("解析 credentials.json 失败: {e}"))?;
+    if let Some(cred_path) = account.credentials_path.as_ref().filter(|s| !s.trim().is_empty()) {
+        let raw = fs::read_to_string(cred_path)
+            .map_err(|e| format!("读取 credentials.json 失败: {e}"))?;
+        let creds: AuthorizedUserFile =
+            serde_json::from_str(&raw).map_err(|e| format!("解析 credentials.json 失败: {e}"))?;
 
-    let (_, client) = state.get_http_client()?;
-    let resp = client
-        .post(COLAB_OAUTH_TOKEN_URI)
-        .form(&[
-            ("client_id", creds.client_id.as_str()),
-            ("client_secret", creds.client_secret.as_str()),
-            ("refresh_token", creds.refresh_token.as_str()),
-            ("grant_type", "refresh_token"),
-        ])
-        .send()
-        .await
-        .map_err(|e| format!("刷新 Access Token 失败: {e}"))?;
+        let (_, client) = state.get_http_client()?;
+        let resp = client
+            .post(COLAB_OAUTH_TOKEN_URI)
+            .form(&[
+                ("client_id", creds.client_id.as_str()),
+                ("client_secret", creds.client_secret.as_str()),
+                ("refresh_token", creds.refresh_token.as_str()),
+                ("grant_type", "refresh_token"),
+            ])
+            .send()
+            .await
+            .map_err(|e| format!("刷新 Access Token 失败: {e}"))?;
 
-    if !resp.status().is_success() {
-        let status = resp.status();
-        let body = resp.text().await.unwrap_or_default();
-        return Err(format!("刷新 Token 返回 HTTP {status}: {body}"));
+        if !resp.status().is_success() {
+            let status = resp.status();
+            let body = resp.text().await.unwrap_or_default();
+            return Err(format!("刷新 Token 返回 HTTP {status}: {body}"));
+        }
+
+        let token: TokenExchangeResp = resp
+            .json()
+            .await
+            .map_err(|e| format!("解析刷新响应失败: {e}"))?;
+        return Ok(token.access_token);
     }
 
-    let token: TokenExchangeResp = resp
-        .json()
-        .await
-        .map_err(|e| format!("解析刷新响应失败: {e}"))?;
-    Ok(token.access_token)
+    // DefaultOauth2 fallback: read & refresh access token from `colab_cli`'s OS Keyring
+    // using the exact Python interpreter that hosts `colab_cli`.
+    mint_default_oauth2_access_token(state).await
+}
+
+fn find_colab_venv_python(colab_bin: &std::path::Path) -> Option<std::path::PathBuf> {
+    #[cfg(not(target_os = "windows"))]
+    {
+        if let Ok(content) = fs::read_to_string(colab_bin) {
+            if let Some(first_line) = content.lines().next() {
+                if let Some(shebang) = first_line.strip_prefix("#!") {
+                    let candidate = shebang.trim().split_whitespace().next().unwrap_or("");
+                    if !candidate.is_empty() && candidate != "/usr/bin/env" {
+                        let p = std::path::PathBuf::from(candidate);
+                        if p.is_file() {
+                            return Some(p);
+                        }
+                    }
+                }
+            }
+        }
+        if let Some(parent) = colab_bin.parent() {
+            for name in ["python3", "python"] {
+                let p = parent.join(name);
+                if p.is_file() {
+                    return Some(p);
+                }
+            }
+        }
+        if let Some(home) = dirs::home_dir() {
+            let p = home
+                .join(".local")
+                .join("share")
+                .join("google-colab-cli")
+                .join("bin")
+                .join("python");
+            if p.is_file() {
+                return Some(p);
+            }
+        }
+    }
+
+    #[cfg(target_os = "windows")]
+    {
+        if let Some(parent) = colab_bin.parent() {
+            let p = parent.join("python.exe");
+            if p.is_file() {
+                return Some(p);
+            }
+            if let Ok(content) = fs::read_to_string(colab_bin) {
+                for tok in content.split('"') {
+                    if tok.to_lowercase().ends_with("colab.exe") {
+                        if let Some(dir) = std::path::Path::new(tok).parent() {
+                            let py = dir.join("python.exe");
+                            if py.is_file() {
+                                return Some(py);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        if let Some(home) = dirs::home_dir() {
+            let p = home
+                .join(".local")
+                .join("share")
+                .join("google-colab-cli")
+                .join("Scripts")
+                .join("python.exe");
+            if p.is_file() {
+                return Some(p);
+            }
+        }
+    }
+
+    None
+}
+
+async fn mint_default_oauth2_access_token(state: &AppState) -> Result<String, String> {
+    let cfg = state.get_config();
+    let colab_bin = crate::colab::cli::find_colab_binary(cfg.colab_bin_override.as_deref())
+        .ok_or_else(|| "未找到 colab CLI，无法读取默认 OAuth2 令牌".to_string())?;
+    let py = find_colab_venv_python(&colab_bin)
+        .ok_or_else(|| "未定位到 colab CLI 所属 Python 环境".to_string())?;
+    let proxy = crate::colab::proxy::resolve_effective_proxy(&cfg);
+
+    let script = r#"
+from colab_cli.auth import AuthProvider, get_credentials
+from google.auth.transport.requests import Request
+sess = get_credentials(provider=AuthProvider.OAUTH2)
+if not sess.credentials.valid or not sess.credentials.token:
+    sess.credentials.refresh(Request())
+print("__CP_TOK__" + (sess.credentials.token or ""), flush=True)
+"#;
+
+    let mut cmd = tokio::process::Command::new(py);
+    cmd.args(["-c", script]);
+    crate::colab::proxy::apply_proxy_env(&mut cmd, proxy.as_deref());
+
+    let res = crate::colab::process::run_bounded_command(
+        cmd,
+        None,
+        Duration::from_secs(20),
+        None,
+        &state.children,
+    )
+    .await?;
+
+    if res.exit_code != 0 {
+        return Err(format!(
+            "读取系统钥匙串 OAuth2 令牌失败: {}",
+            res.stderr.trim()
+        ));
+    }
+    let tok = res
+        .stdout
+        .lines()
+        .find_map(|l| l.trim().strip_prefix("__CP_TOK__"))
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| "未从默认 colab CLI 获取到有效 Access Token".to_string())?;
+    Ok(tok.to_string())
 }
 
 pub fn remove_account(state: &Arc<AppState>, account_id: &str) -> Result<(), String> {
