@@ -256,7 +256,7 @@ export const DriveBackupPage: React.FC<DriveBackupPageProps> = ({
             <div>
               <h2 className="text-sm font-semibold text-white">一键自动挂载 Google Drive</h2>
               <p className="text-[11px] text-slate-400">
-                底层调用 `colab drivemount`：若需授权会自动弹出浏览器并每 2.5 秒自动探测授权结果，无需回终端按回车
+                底层调用 `colab drivemount`：若需授权会自动弹出浏览器并每 2 秒自动探测授权结果，无需回终端按回车
               </p>
             </div>
           </div>
@@ -359,7 +359,7 @@ export const DriveBackupPage: React.FC<DriveBackupPageProps> = ({
                     <div className="text-[11px] text-amber-200 flex items-center gap-2">
                       <RefreshCw className="w-3 h-3 animate-spin text-amber-400" />
                       <span>
-                        正在每 2.5s 自动检测 <b>{m.accountEmail}</b> 的浏览器授权状态，点击允许后将自动继续挂载...
+                        正在每 2s 自动检测 <b>{m.accountEmail}</b> 的浏览器授权状态，点击允许后将自动继续挂载...
                       </span>
                     </div>
                   )}

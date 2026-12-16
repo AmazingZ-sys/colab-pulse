@@ -2,24 +2,34 @@ import React, { useEffect, useMemo, useRef, useState } from "react";
 import {
   ArrowDown,
   CheckCircle2,
+  Cloud,
   Copy,
+  ExternalLink,
   Loader2,
   OctagonX,
   PlayCircle,
   Power,
+  RefreshCw,
   TerminalSquare,
   X,
   XCircle,
 } from "lucide-react";
-import { formatShortTime } from "../lib/api";
-import type { LifecycleRunStage, LifecycleRunState } from "../types/colab";
+import { api, formatShortTime } from "../lib/api";
+import type {
+  DriveMountState,
+  LifecycleRunStage,
+  LifecycleRunState,
+} from "../types/colab";
 
 interface LifecycleLogDrawerProps {
   open: boolean;
   runs: LifecycleRunState[];
+  driveMounts?: DriveMountState[];
   selectedRunId: string | null;
   onSelectRun: (runId: string) => void;
   onForceStop?: (accountId: string, sessionName: string) => Promise<void>;
+  onRemountDrive?: (accountId: string, sessionName: string) => Promise<void>;
+  onConfirmDriveAuth?: (mountId: string) => Promise<void>;
   onClose: () => void;
   onToast: (type: "info" | "success" | "error", msg: string) => void;
 }
@@ -45,20 +55,37 @@ export function isLifecycleRunActive(run: LifecycleRunState): boolean {
 export const LifecycleLogDrawer: React.FC<LifecycleLogDrawerProps> = ({
   open,
   runs,
+  driveMounts = [],
   selectedRunId,
   onSelectRun,
   onForceStop,
+  onRemountDrive,
+  onConfirmDriveAuth,
   onClose,
   onToast,
 }) => {
   const scrollRef = useRef<HTMLDivElement | null>(null);
   const [autoFollow, setAutoFollow] = useState(true);
   const [forcingStop, setForcingStop] = useState(false);
+  const [remounting, setRemounting] = useState(false);
 
   const activeRun = useMemo(() => {
     if (!runs.length) return null;
     return runs.find((r) => r.runId === selectedRunId) ?? runs[0];
   }, [runs, selectedRunId]);
+
+  const activeDriveMount = useMemo(() => {
+    if (!activeRun || activeRun.stage !== "waiting_drive") return null;
+    const matching = driveMounts.filter(
+      (m) =>
+        m.accountId === activeRun.accountId &&
+        m.sessionName === activeRun.sessionName
+    );
+    if (!matching.length) return null;
+    return matching
+      .slice()
+      .sort((a, b) => b.updatedAt.localeCompare(a.updatedAt))[0];
+  }, [activeRun, driveMounts]);
 
   useEffect(() => {
     if (!open || !autoFollow) return;
@@ -300,6 +327,77 @@ export const LifecycleLogDrawer: React.FC<LifecycleLogDrawerProps> = ({
                   {activeRun.message}
                 </span>
               </div>
+
+              {/* Inline Google Drive Mount Controls when waiting on Stage 2 */}
+              {activeRun.stage === "waiting_drive" && (
+                <div
+                  className={`rounded-xl border px-3 py-2.5 flex flex-wrap items-center justify-between gap-2.5 text-xs ${
+                    activeDriveMount?.status === "awaiting_browser_auth"
+                      ? "bg-amber-500/12 border-amber-500/40"
+                      : activeDriveMount?.status === "failed"
+                      ? "bg-rose-500/12 border-rose-500/35"
+                      : "bg-violet-500/10 border-violet-500/30"
+                  }`}
+                >
+                  <div className="flex items-center gap-2 min-w-0">
+                    <Cloud className="w-4 h-4 text-violet-300 shrink-0" />
+                    <div className="min-w-0">
+                      <div className="text-[11px] font-medium text-white truncate">
+                        {activeDriveMount
+                          ? activeDriveMount.message
+                          : "正在等待 Google Drive 挂载任务就绪..."}
+                      </div>
+                      {activeDriveMount?.status === "awaiting_browser_auth" &&
+                        activeDriveMount.autoPollingAuth && (
+                          <div className="text-[10px] text-amber-200/90 mt-0.5">
+                            正在每 2 秒自动探测 {activeDriveMount.accountEmail} 的授权状态，点击允许后自动继续
+                          </div>
+                        )}
+                    </div>
+                  </div>
+                  <div className="flex flex-wrap items-center gap-1.5 shrink-0">
+                    {activeDriveMount?.authUrl && (
+                      <button
+                        onClick={() => api.openExternalUrl(activeDriveMount.authUrl!)}
+                        className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg text-[11px] font-medium bg-slate-800 text-cyan-300 border border-cyan-500/30 hover:bg-slate-700"
+                      >
+                        <ExternalLink className="w-3 h-3" /> 打开浏览器授权页
+                      </button>
+                    )}
+                    {activeDriveMount?.status === "awaiting_browser_auth" &&
+                      onConfirmDriveAuth && (
+                        <button
+                          onClick={() => onConfirmDriveAuth(activeDriveMount.mountId)}
+                          className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg text-[11px] font-semibold bg-emerald-500 text-slate-950 hover:brightness-110"
+                        >
+                          <CheckCircle2 className="w-3 h-3" /> 我已完成授权，立即继续
+                        </button>
+                      )}
+                    {onRemountDrive && (
+                      <button
+                        disabled={remounting}
+                        onClick={async () => {
+                          setRemounting(true);
+                          try {
+                            await onRemountDrive(
+                              activeRun.accountId,
+                              activeRun.sessionName
+                            );
+                          } finally {
+                            setRemounting(false);
+                          }
+                        }}
+                        className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg text-[11px] font-medium bg-violet-500/25 text-violet-200 border border-violet-500/40 hover:bg-violet-500/35 disabled:opacity-50"
+                      >
+                        <RefreshCw
+                          className={`w-3 h-3 ${remounting ? "animate-spin" : ""}`}
+                        />
+                        {remounting ? "发起中..." : "重新发起挂载"}
+                      </button>
+                    )}
+                  </div>
+                </div>
+              )}
             </div>
 
             {/* Streaming Log Terminal */}

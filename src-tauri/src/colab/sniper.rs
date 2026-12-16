@@ -1,3 +1,4 @@
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -73,6 +74,8 @@ pub async fn start_sniper_task(
     let app_bg = app.clone();
     let state_bg = state.clone();
     let task_key_bg = task_key.clone();
+    let run_id_cell = Arc::new(AtomicU64::new(0));
+    let run_id_bg = run_id_cell.clone();
 
     let handle = tokio::spawn(async move {
         let mut st = initial;
@@ -390,15 +393,19 @@ pub async fn start_sniper_task(
             }
         }
 
-        let _ = task_key_bg;
+        let rid = run_id_bg.load(Ordering::SeqCst);
+        if rid > 0 {
+            state_bg.tasks.finish(&task_key_bg, rid);
+        }
     });
 
-    state.tasks.register_replace(
+    let run_id = state.tasks.register_replace(
         task_key,
         format!("抢机轮询 ({})", config.name),
         cancel,
         handle.abort_handle(),
     );
+    run_id_cell.store(run_id, Ordering::SeqCst);
 
     Ok(state
         .sniper_tasks
@@ -429,6 +436,13 @@ async fn run_post_snipe_hooks(
     config: &SniperTaskConfig,
     cancel: &CancellationToken,
 ) {
+    // Brief cool-down so the freshly allocated Colab VM's Jupyter gateway finishes warming up
+    // before we open the initial Drive mount kernel + WebSocket.
+    tokio::select! {
+        _ = cancel.cancelled() => return,
+        _ = tokio::time::sleep(Duration::from_secs(2)) => {}
+    }
+
     let drive_mount_id = if config.auto_mount_drive {
         start_auto_drive_mount(
             app.clone(),
@@ -444,7 +458,8 @@ async fn run_post_snipe_hooks(
         None
     };
 
-    // Start SSH tunnel right away so ports are ready as soon as remote services boot
+    // Stagger SSH tunnel startup by 4s so `colab ssh --proxy-mode` doesn't contend with the
+    // initial `colab drivemount` kernel/WebSocket handshake on a brand-new runtime.
     if config.auto_start_tunnel && !config.tunnel_ports.is_empty() {
         let tunnel_cfg = TunnelConfig {
             id: format!("tun_{}_{}", account_id, config.session_name),
@@ -459,34 +474,76 @@ async fn run_post_snipe_hooks(
             compression: true,
         };
         if upsert_tunnel_config(state, tunnel_cfg.clone()).is_ok() {
-            let _ = start_tunnel(app.clone(), state.clone(), tunnel_cfg.id).await;
+            let app_t = app.clone();
+            let state_t = state.clone();
+            let cancel_t = cancel.clone();
+            let tun_id = tunnel_cfg.id.clone();
+            tokio::spawn(async move {
+                tokio::select! {
+                    _ = cancel_t.cancelled() => return,
+                    _ = tokio::time::sleep(Duration::from_secs(4)) => {}
+                }
+                let _ = start_tunnel(app_t, state_t, tun_id).await;
+            });
         }
     }
 
     if config.auto_run_startup {
         let wait_drive = config.auto_mount_drive && state.get_config().wait_drive_before_startup;
-        if let Err(e) = execute_startup_command_with_options(
-            app,
-            state,
-            account_id,
-            &config.session_name,
-            StartupOptions {
-                custom_override: None,
-                drive_mount_id,
-                drive_mount_path: Some(config.drive_mount_path.clone()),
-                wait_for_drive: wait_drive,
-                cancel: Some(cancel.clone()),
-            },
-        )
-        .await
-        {
-            state.push_log(
-                Some(app),
-                "error",
-                "lifecycle",
-                format!("抢机后自动开机同步/恢复未完成（{}）：{e}", config.session_name),
-            );
+        // Register under `startup:<acc>::<sess>` as well so Force Stop cancels it immediately!
+        let startup_cancel = cancel.child_token();
+        let startup_cancel_bg = startup_cancel.clone();
+        let startup_key = format!("startup:{account_id}::{}", config.session_name);
+        let app_s = app.clone();
+        let state_s = state.clone();
+        let acc_s = account_id.to_string();
+        let sess_s = config.session_name.clone();
+        let mount_path_s = config.drive_mount_path.clone();
+
+        let startup_handle = tokio::spawn(async move {
+            execute_startup_command_with_options(
+                &app_s,
+                &state_s,
+                &acc_s,
+                &sess_s,
+                StartupOptions {
+                    custom_override: None,
+                    drive_mount_id,
+                    drive_mount_path: Some(mount_path_s),
+                    wait_for_drive: wait_drive,
+                    cancel: Some(startup_cancel_bg),
+                },
+            )
+            .await
+        });
+
+        let startup_run_id = state.tasks.register_replace(
+            startup_key.clone(),
+            format!("开机同步与恢复 ({})", config.session_name),
+            startup_cancel,
+            startup_handle.abort_handle(),
+        );
+
+        match startup_handle.await {
+            Ok(Err(e)) => {
+                state.push_log(
+                    Some(app),
+                    "error",
+                    "lifecycle",
+                    format!("抢机后自动开机同步/恢复未完成（{}）：{e}", config.session_name),
+                );
+            }
+            Err(_) => {
+                state.push_log(
+                    Some(app),
+                    "warn",
+                    "lifecycle",
+                    format!("抢机后开机同步/恢复任务已被中断（{}）", config.session_name),
+                );
+            }
+            Ok(Ok(_)) => {}
         }
+        state.tasks.finish(&startup_key, startup_run_id);
     }
 }
 

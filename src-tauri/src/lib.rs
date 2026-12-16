@@ -425,7 +425,10 @@ async fn create_session(
         let cancel = CancellationToken::new();
         let cancel_bg = cancel.clone();
         let task_key = format!("startup:{acc_id}::{sess}");
+        let task_key_bg = task_key.clone();
         let label = format!("开机同步与恢复 ({sess})");
+        let run_id_cell = Arc::new(std::sync::atomic::AtomicU64::new(0));
+        let run_id_bg = run_id_cell.clone();
         let handle = tokio::spawn(async move {
             if let Err(e) = execute_startup_command_with_options(
                 &app_c,
@@ -449,10 +452,15 @@ async fn create_session(
                     format!("会话 {sess} 自动开机同步/恢复未完成：{e}"),
                 );
             }
+            let rid = run_id_bg.load(std::sync::atomic::Ordering::SeqCst);
+            if rid > 0 {
+                st_c.tasks.finish(&task_key_bg, rid);
+            }
         });
-        state
+        let run_id = state
             .tasks
             .register_replace(task_key, label, cancel, handle.abort_handle());
+        run_id_cell.store(run_id, std::sync::atomic::Ordering::SeqCst);
     }
 
     if request.auto_start_tunnel {
@@ -490,7 +498,13 @@ async fn create_session(
             compression: true,
         };
         if upsert_tunnel_config(state.inner(), tun_cfg.clone()).is_ok() {
-            let _ = start_tunnel(app.clone(), state.inner().clone(), tun_cfg.id).await;
+            let app_t = app.clone();
+            let st_t = state.inner().clone();
+            let tun_id = tun_cfg.id.clone();
+            tokio::spawn(async move {
+                tokio::time::sleep(std::time::Duration::from_secs(3)).await;
+                let _ = start_tunnel(app_t, st_t, tun_id).await;
+            });
         }
     }
 

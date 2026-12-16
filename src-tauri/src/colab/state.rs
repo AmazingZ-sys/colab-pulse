@@ -1,8 +1,8 @@
 use std::collections::{HashMap, VecDeque};
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::Mutex;
+use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
 use chrono::Utc;
@@ -190,6 +190,7 @@ impl TaskRegistry {
 pub struct ActiveDriveMountControl {
     pub confirm_tx: mpsc::Sender<()>,
     pub cancel_token: CancellationToken,
+    pub child_pid: Arc<AtomicU32>,
 }
 
 pub struct SessionTelemetryStore {
@@ -608,6 +609,11 @@ impl AppState {
         if let Ok(mut controls) = self.drive_controls.lock() {
             for (_, ctrl) in controls.drain() {
                 ctrl.cancel_token.cancel();
+                let pid = ctrl.child_pid.swap(0, Ordering::SeqCst);
+                if pid > 0 {
+                    crate::colab::process::kill_process_tree(pid);
+                    self.children.unregister(pid);
+                }
             }
         }
         self.children.kill_all();

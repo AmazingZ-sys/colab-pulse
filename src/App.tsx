@@ -85,6 +85,7 @@ export default function App() {
   const [logDrawerOpen, setLogDrawerOpen] = useState(false);
   const [selectedRunId, setSelectedRunId] = useState<string | null>(null);
   const seenRunIdsRef = useRef<Set<string>>(new Set());
+  const refreshedSniperStageRef = useRef<Set<string>>(new Set());
   const [tunnels, setTunnels] = useState<TunnelRuntimeState[]>([]);
   const [monitors, setMonitors] = useState<Record<string, SessionMonitorState>>({});
   const [logs, setLogs] = useState<LogEntry[]>([]);
@@ -296,8 +297,17 @@ export default function App() {
         ? prev.map((t) => (t.config.id === task.config.id ? task : t))
         : [task, ...prev];
     });
-    if (task.status === "succeeded") {
-      refreshSessions();
+    if (task.status === "post_processing" || task.status === "succeeded") {
+      const stageKey = `${task.config.id}:${task.status}`;
+      if (!refreshedSniperStageRef.current.has(stageKey)) {
+        refreshedSniperStageRef.current.add(stageKey);
+        if (refreshedSniperStageRef.current.size > 40) {
+          refreshedSniperStageRef.current = new Set(
+            Array.from(refreshedSniperStageRef.current).slice(-20)
+          );
+        }
+        refreshSessions();
+      }
     }
   });
 
@@ -371,6 +381,30 @@ export default function App() {
       }
     },
     [refreshSessions, pushToast]
+  );
+
+  const handleMountDriveFromDrawer = useCallback(
+    async (accountId: string, sessionName: string) => {
+      try {
+        await api.mountGoogleDrive(accountId, sessionName, "/content/drive");
+        pushToast("info", `已为会话 ${sessionName} 重新发起 Google Drive 挂载`);
+      } catch (e) {
+        pushToast("error", String(e));
+      }
+    },
+    [pushToast]
+  );
+
+  const handleConfirmDriveFromDrawer = useCallback(
+    async (mountId: string) => {
+      try {
+        await api.confirmDriveMountAuth(mountId);
+        pushToast("info", "已发送继续挂载信号...");
+      } catch (e) {
+        pushToast("error", String(e));
+      }
+    },
+    [pushToast]
   );
 
   const activeSnipersCount = sniperTasks.filter(
@@ -675,9 +709,12 @@ export default function App() {
       <LifecycleLogDrawer
         open={logDrawerOpen}
         runs={lifecycleRuns}
+        driveMounts={driveMounts}
         selectedRunId={selectedRunId}
         onSelectRun={setSelectedRunId}
         onForceStop={handleForceStopFromDrawer}
+        onRemountDrive={handleMountDriveFromDrawer}
+        onConfirmDriveAuth={handleConfirmDriveFromDrawer}
         onClose={() => setLogDrawerOpen(false)}
         onToast={pushToast}
       />

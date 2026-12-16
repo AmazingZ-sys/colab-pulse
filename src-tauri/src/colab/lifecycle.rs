@@ -8,7 +8,9 @@ use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
 use crate::colab::cli::{check_drive_mounted, run_colab_for_account};
-use crate::colab::drive::{find_active_drive_mount_id, wait_for_drive_mount_ready};
+use crate::colab::drive::{
+    cancel_drive_mounts_for_session, find_active_drive_mount_id, wait_for_drive_mount_ready,
+};
 use crate::colab::models::{
     ExecResult, LifecyclePreset, LifecycleRunKind, LifecycleRunStage, LifecycleRunState,
     DEFAULT_SHUTDOWN_COMMAND, DEFAULT_STARTUP_COMMAND,
@@ -1014,6 +1016,7 @@ else:
 }
 
 /// Run the configured startup command (plus optional local pre-boot hook) for a session.
+/// Registers under `startup:<acc>::<sess>` so Force Stop can interrupt manual runs too.
 pub async fn execute_startup_command(
     app: &AppHandle,
     state: &Arc<AppState>,
@@ -1023,20 +1026,45 @@ pub async fn execute_startup_command(
 ) -> Result<ExecResult, String> {
     let cfg = state.get_config();
     let active_mount = find_active_drive_mount_id(state, account_id, session_name);
-    execute_startup_command_with_options(
-        app,
-        state,
-        account_id,
-        session_name,
-        StartupOptions {
-            custom_override,
-            wait_for_drive: active_mount.is_some() && cfg.wait_drive_before_startup,
-            drive_mount_id: active_mount,
-            drive_mount_path: None,
-            cancel: None,
-        },
-    )
-    .await
+    let startup_key = format!("startup:{account_id}::{session_name}");
+    let cancel = CancellationToken::new();
+    let cancel_bg = cancel.clone();
+    let app_bg = app.clone();
+    let state_bg = state.clone();
+    let acc_bg = account_id.to_string();
+    let sess_bg = session_name.to_string();
+    let wait_for_drive = active_mount.is_some() && cfg.wait_drive_before_startup;
+
+    let handle = tokio::spawn(async move {
+        execute_startup_command_with_options(
+            &app_bg,
+            &state_bg,
+            &acc_bg,
+            &sess_bg,
+            StartupOptions {
+                custom_override,
+                wait_for_drive,
+                drive_mount_id: active_mount,
+                drive_mount_path: None,
+                cancel: Some(cancel_bg),
+            },
+        )
+        .await
+    });
+
+    let run_id = state.tasks.register_replace(
+        startup_key.clone(),
+        format!("开机同步与恢复 ({session_name})"),
+        cancel,
+        handle.abort_handle(),
+    );
+
+    let res = match handle.await {
+        Ok(r) => r,
+        Err(_) => Err("开机脚本已被中断".to_string()),
+    };
+    state.tasks.finish(&startup_key, run_id);
+    res
 }
 
 /// Full startup pipeline:
@@ -1165,6 +1193,7 @@ pub async fn execute_startup_command_with_options(
             .drive_mount_id
             .clone()
             .or_else(|| find_active_drive_mount_id(state, account_id, session_name));
+        let pipeline_started_at = tracker.run.started_at.clone();
         let mounted = match wait_for_drive_mount_ready(
             app,
             state,
@@ -1172,8 +1201,13 @@ pub async fn execute_startup_command_with_options(
             account_id,
             session_name,
             &mount_path,
+            &pipeline_started_at,
             480,
             cancel_ref,
+            |msg| {
+                tracker.push_line(msg);
+                tracker.flush_now();
+            },
         )
         .await
         {
@@ -1377,6 +1411,13 @@ async fn force_stop_session_impl(
     state
         .tasks
         .cancel(&format!("drive:{account_id}::{session_name}"));
+    cancel_drive_mounts_for_session(
+        Some(app),
+        state,
+        account_id,
+        session_name,
+        "因强制关机已取消挂载",
+    );
     state
         .tasks
         .cancel(&format!("monitor:{account_id}::{session_name}"));
@@ -1649,6 +1690,13 @@ async fn graceful_stop_session_cancellable(
     state
         .tasks
         .cancel(&format!("drive:{account_id}::{session_name}"));
+    cancel_drive_mounts_for_session(
+        Some(app),
+        state,
+        account_id,
+        session_name,
+        "因关机已取消挂载",
+    );
 
     // Stop active telemetry monitor & purge its buffer to free RAM
     let mon_key = format!("monitor:{account_id}::{session_name}");
