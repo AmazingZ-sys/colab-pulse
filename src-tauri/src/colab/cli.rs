@@ -150,6 +150,7 @@ pub async fn run_colab_for_account(
     .await
 }
 
+#[allow(dead_code)]
 pub async fn run_colab_for_account_streaming<F>(
     state: &AppState,
     account: &AccountProfile,

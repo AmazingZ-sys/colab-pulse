@@ -4,6 +4,15 @@ All notable changes to **ColabPulse** will be documented in this file.
 
 ## [Unreleased]
 
+## [v1.0.5] - 2026-12-16
+
+### Fixed & Improved
+- **远端开/关机脚本升级为「VM 脱离内核后台运行 + 增量日志轮询流式回传」**：
+  - 彻底解决新机器冷启动（ComfyUI 安装 + 约 400MB DriveFS Toonflow 工作区同步，耗时 5~7 分钟）触发单条 `colab exec` 320 秒超时误报卡住的问题。
+  - 脚本在 Colab VM 独立会话中运行并将日志写入临时文件，后端每 2 秒通过短连接按字节偏移量增量拉取新行并实时流式展示，单次代理/网络闪断自动断点续传，且绝不会因后台守护进程继承管道 FD 卡死。
+- **放宽开/关机脚本默认超时**：默认 `lifecycleTimeoutSec` 提升至 `900` 秒（15 分钟），支持最高配置至 `3600` 秒（1 小时）。
+
+
 ## [v1.0.4] - 2026-12-16
 
 ### Fixed

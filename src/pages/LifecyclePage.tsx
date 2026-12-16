@@ -325,13 +325,13 @@ export const LifecyclePage: React.FC<LifecyclePageProps> = ({
             超时(秒)
             <input
               type="number"
-              min={10}
-              max={600}
+              min={30}
+              max={3600}
               value={draft.lifecycleTimeoutSec}
               onChange={(e) =>
                 setDraft({ ...draft, lifecycleTimeoutSec: Number(e.target.value) })
               }
-              className="w-16 px-2 py-1 rounded bg-slate-950 border border-white/10 font-mono text-white text-center"
+              className="w-20 px-2 py-1 rounded bg-slate-950 border border-white/10 font-mono text-white text-center"
             />
           </label>
         </div>

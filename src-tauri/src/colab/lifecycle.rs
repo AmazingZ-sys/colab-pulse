@@ -7,15 +7,15 @@ use tokio::process::Command;
 use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
-use crate::colab::cli::{
-    check_drive_mounted, run_colab_for_account, run_colab_for_account_streaming,
-};
+use crate::colab::cli::{check_drive_mounted, run_colab_for_account};
 use crate::colab::drive::{find_active_drive_mount_id, wait_for_drive_mount_ready};
 use crate::colab::models::{
     ExecResult, LifecyclePreset, LifecycleRunKind, LifecycleRunStage, LifecycleRunState,
     DEFAULT_SHUTDOWN_COMMAND, DEFAULT_STARTUP_COMMAND,
 };
-use crate::colab::process::{run_bounded_command, run_streaming_command};
+use crate::colab::process::{
+    run_bounded_command, run_streaming_command, MAX_STREAM_CAPTURE_BYTES,
+};
 use crate::colab::proxy::{apply_proxy_env, resolve_effective_proxy};
 use crate::colab::state::{AppState, MAX_TASK_LOG_LINES};
 use crate::colab::tunnel::stop_tunnels_for_session;
@@ -306,7 +306,7 @@ pub async fn run_local_shell_script(
     run_bounded_command(
         cmd,
         None,
-        Duration::from_secs(timeout_sec.clamp(10, 600)),
+        Duration::from_secs(timeout_sec.clamp(10, 3600)),
         None,
         &state.children,
     )
@@ -359,7 +359,7 @@ where
     run_streaming_command(
         cmd,
         None,
-        Duration::from_secs(timeout_sec.clamp(10, 600)),
+        Duration::from_secs(timeout_sec.clamp(10, 3600)),
         cancel,
         &state.children,
         on_line,
@@ -389,7 +389,7 @@ pub async fn run_remote_shell_script_cancellable(
 ) -> Result<ExecResult, String> {
     let account = state.find_account(account_id)?;
     let encoded = base64_encode(script.as_bytes());
-    let timeout = timeout_sec.clamp(10, 600);
+    let timeout = timeout_sec.clamp(10, 3600);
 
     let py_wrapper = format!(
         r#"import base64, subprocess, sys
@@ -441,6 +441,38 @@ print(f"__COLABPULSE_RC__={{rc}}", flush=True)
     Ok(res)
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct DetachedPollReply {
+    next_offset: u64,
+    has_more: bool,
+    done: bool,
+    rc: Option<i32>,
+    b64: String,
+}
+
+fn parse_detached_poll_reply(stdout: &str) -> Option<DetachedPollReply> {
+    let json_str = stdout
+        .lines()
+        .find_map(|l| l.trim().strip_prefix("__CP_LC_POLL__"))?;
+    let val: serde_json::Value = serde_json::from_str(json_str).ok()?;
+    Some(DetachedPollReply {
+        next_offset: val.get("nextOffset")?.as_u64()?,
+        has_more: val.get("hasMore").and_then(|v| v.as_bool()).unwrap_or(false),
+        done: val.get("done").and_then(|v| v.as_bool()).unwrap_or(false),
+        rc: val.get("rc").and_then(|v| v.as_i64()).map(|n| n as i32),
+        b64: val
+            .get("b64")
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .to_string(),
+    })
+}
+
+/// Execute a remote bash script DETACHED from the Jupyter kernel on the Colab VM, then stream
+/// incremental log chunks back every 2 seconds via short `colab exec` polls:
+/// - Immune to long-lived WebSocket timeouts (supports cold boots taking 5–30+ minutes).
+/// - Immune to inherited stdout pipe FD hangs when background daemons (ComfyUI / Toonflow) start.
+/// - Resilient to transient local proxy/network blips (resumes seamlessly from exact byte offset).
 async fn run_remote_shell_script_streaming<F>(
     state: &Arc<AppState>,
     account_id: &str,
@@ -448,64 +480,304 @@ async fn run_remote_shell_script_streaming<F>(
     script: &str,
     timeout_sec: u64,
     cancel: Option<&CancellationToken>,
-    on_line: F,
+    mut on_line: F,
 ) -> Result<ExecResult, String>
 where
     F: FnMut(bool, &str) + Send,
 {
     let account = state.find_account(account_id)?;
-    let encoded = base64_encode(script.as_bytes());
-    let timeout = timeout_sec.clamp(10, 600);
+    let started = Instant::now();
+    let timeout = timeout_sec.clamp(30, 3600);
+    let run_tag = Uuid::new_v4().simple().to_string()[..12].to_string();
+    let run_tag_json = serde_json::to_string(&run_tag).map_err(|e| e.to_string())?;
+    let encoded_json =
+        serde_json::to_string(&base64_encode(script.as_bytes())).map_err(|e| e.to_string())?;
 
-    let py_wrapper = format!(
-        r#"import base64, subprocess, sys
-script = base64.b64decode("{encoded}").decode("utf-8", errors="replace")
-proc = subprocess.Popen(
-    ["bash", "-lc", script],
-    stdout=subprocess.PIPE,
-    stderr=subprocess.STDOUT,
-    text=True,
-    bufsize=1,
+    // Step 1: Launch script detached in its own session on the Colab VM
+    let py_launch = format!(
+        r#"import base64, os, subprocess, sys
+
+run_tag = {run_tag_json}
+script_path = f"/tmp/colabpulse_lc_{{run_tag}}.sh"
+log_path = f"/tmp/colabpulse_lc_{{run_tag}}.log"
+rc_path = f"/tmp/colabpulse_lc_{{run_tag}}.rc"
+pid_path = f"/tmp/colabpulse_lc_{{run_tag}}.pid"
+runner_path = f"/tmp/colabpulse_lc_{{run_tag}}_runner.py"
+
+with open(script_path, "wb") as f:
+    f.write(base64.b64decode({encoded_json}))
+os.chmod(script_path, 0o700)
+
+runner_code = (
+    "import os, subprocess\n"
+    f"log_f = open({{log_path!r}}, 'wb')\n"
+    f"p = subprocess.Popen(['bash', '-lc', {{script_path!r}}], stdin=subprocess.DEVNULL, stdout=log_f, stderr=subprocess.STDOUT)\n"
+    "rc = p.wait()\n"
+    "log_f.flush()\n"
+    "log_f.close()\n"
+    f"tmp = {{rc_path!r}} + '.tmp'\n"
+    "with open(tmp, 'w') as f:\n"
+    "    f.write(str(rc))\n"
+    f"os.replace(tmp, {{rc_path!r}})\n"
 )
-try:
-    for line in proc.stdout:
-        sys.stdout.write(line)
-        sys.stdout.flush()
-    rc = proc.wait(timeout={timeout})
-except subprocess.TimeoutExpired:
-    proc.kill()
-    print("[colabpulse] SCRIPT_TIMEOUT", flush=True)
-    rc = 124
-print(f"__COLABPULSE_RC__={{rc}}", flush=True)
+with open(runner_path, "w", encoding="utf-8") as f:
+    f.write(runner_code)
+
+proc = subprocess.Popen(
+    [sys.executable, runner_path],
+    stdin=subprocess.DEVNULL,
+    stdout=subprocess.DEVNULL,
+    stderr=subprocess.DEVNULL,
+    start_new_session=True,
+)
+with open(pid_path, "w", encoding="utf-8") as f:
+    f.write(str(proc.pid))
+print(f"__CP_LC_PID__={{proc.pid}}", flush=True)
 "#
     );
 
-    let cli_timeout = timeout + 20;
-    let mut res = run_colab_for_account_streaming(
+    let launch_res = run_colab_for_account(
         state,
         &account,
-        &["exec", "-s", session_name, "--timeout", &timeout.to_string()],
-        Some(py_wrapper.as_bytes()),
-        cli_timeout,
+        &["exec", "-s", session_name, "--timeout", "25"],
+        Some(py_launch.as_bytes()),
+        35,
         cancel.cloned(),
-        on_line,
     )
     .await?;
 
-    let mut bash_rc = res.exit_code;
-    let mut cleaned_lines = Vec::new();
-    for line in res.stdout.lines() {
-        if let Some(rc_str) = line.trim().strip_prefix("__COLABPULSE_RC__=") {
-            if let Ok(parsed) = rc_str.trim().parse::<i32>() {
-                bash_rc = parsed;
+    if launch_res.exit_code != 0 || !launch_res.stdout.contains("__CP_LC_PID__=") {
+        return Err(format!(
+            "启动远端脚本失败 (exit={}): {} {}",
+            launch_res.exit_code,
+            launch_res.stdout.trim(),
+            launch_res.stderr.trim()
+        ));
+    }
+
+    // Helper closure builder to clean up (and optionally kill) remote detached runner
+    let cleanup_remote = |kill_first: bool| {
+        let state_c = state.clone();
+        let acc_c = account.clone();
+        let sess_c = session_name.to_string();
+        let tag_c = run_tag_json.clone();
+        async move {
+            let py_clean = format!(
+                r#"import os, signal
+run_tag = {tag_c}
+pid_path = f"/tmp/colabpulse_lc_{{run_tag}}.pid"
+if {kill_flag} and os.path.isfile(pid_path):
+    try:
+        pid = int(open(pid_path).read().strip())
+        os.killpg(pid, signal.SIGTERM)
+    except Exception:
+        pass
+for suf in (".sh", "_runner.py", ".pid", ".rc", ".log"):
+    try:
+        os.remove(f"/tmp/colabpulse_lc_{{run_tag}}{{suf}}")
+    except OSError:
+        pass
+"#,
+                kill_flag = if kill_first { "True" } else { "False" }
+            );
+            let _ = run_colab_for_account(
+                &state_c,
+                &acc_c,
+                &["exec", "-s", &sess_c, "--timeout", "15"],
+                Some(py_clean.as_bytes()),
+                20,
+                None,
+            )
+            .await;
+        }
+    };
+
+    // Step 2: Incrementally tail log bytes & wait for atomic `.rc` completion file
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(timeout);
+    let mut offset: u64 = 0;
+    let mut pending_bytes: Vec<u8> = Vec::new();
+    let mut full_stdout = String::new();
+    let mut truncated = false;
+    let mut consecutive_poll_errors: u32 = 0;
+
+    loop {
+        if let Some(tok) = cancel {
+            if tok.is_cancelled() {
+                cleanup_remote(true).await;
+                return Err("Cancelled".to_string());
+            }
+        }
+
+        if tokio::time::Instant::now() >= deadline {
+            cleanup_remote(true).await;
+            return Err(format!("远端脚本执行超时 ({timeout}s)"));
+        }
+
+        let py_poll = format!(
+            r#"import base64, json, os
+
+run_tag = {run_tag_json}
+offset = {offset}
+log_path = f"/tmp/colabpulse_lc_{{run_tag}}.log"
+rc_path = f"/tmp/colabpulse_lc_{{run_tag}}.rc"
+pid_path = f"/tmp/colabpulse_lc_{{run_tag}}.pid"
+
+chunk = b""
+next_offset = offset
+has_more = False
+
+if os.path.isfile(log_path):
+    size = os.path.getsize(log_path)
+    if size > offset:
+        with open(log_path, "rb") as f:
+            f.seek(offset)
+            chunk = f.read(65536)
+        next_offset = offset + len(chunk)
+        has_more = size > next_offset
+
+done = False
+rc = None
+if os.path.isfile(rc_path):
+    try:
+        rc = int(open(rc_path).read().strip())
+        done = True
+    except Exception:
+        pass
+elif os.path.isfile(pid_path):
+    try:
+        pid = int(open(pid_path).read().strip())
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        done = True
+        rc = -1
+    except Exception:
+        pass
+
+if done and not has_more and os.path.isfile(log_path):
+    size = os.path.getsize(log_path)
+    if size > next_offset:
+        with open(log_path, "rb") as f:
+            f.seek(next_offset)
+            more = f.read(65536)
+        chunk += more
+        next_offset += len(more)
+        has_more = size > next_offset
+
+payload = {{
+    "nextOffset": next_offset,
+    "hasMore": has_more,
+    "done": done,
+    "rc": rc,
+    "b64": base64.b64encode(chunk).decode("ascii"),
+}}
+print("__CP_LC_POLL__" + json.dumps(payload), flush=True)
+"#
+        );
+
+        let poll_res = run_colab_for_account(
+            state,
+            &account,
+            &["exec", "-s", session_name, "--timeout", "20"],
+            Some(py_poll.as_bytes()),
+            30,
+            cancel.cloned(),
+        )
+        .await;
+
+        match poll_res {
+            Ok(pr) => {
+                if let Some(reply) = parse_detached_poll_reply(&pr.stdout) {
+                    consecutive_poll_errors = 0;
+                    offset = reply.next_offset;
+
+                    if !reply.b64.is_empty() {
+                        let decoded = base64_decode(&reply.b64);
+                        pending_bytes.extend_from_slice(&decoded);
+                        while let Some(nl_pos) = pending_bytes.iter().position(|&b| b == b'\n') {
+                            let line_bytes: Vec<u8> = pending_bytes.drain(..=nl_pos).collect();
+                            let line_str = String::from_utf8_lossy(&line_bytes[..line_bytes.len() - 1]);
+                            let clean_line = line_str.trim_end_matches('\r');
+                            if full_stdout.len() + clean_line.len() + 1 <= MAX_STREAM_CAPTURE_BYTES {
+                                if !full_stdout.is_empty() {
+                                    full_stdout.push('\n');
+                                }
+                                full_stdout.push_str(clean_line);
+                            } else {
+                                truncated = true;
+                            }
+                            on_line(false, clean_line);
+                        }
+                    }
+
+                    if reply.done && !reply.has_more {
+                        if !pending_bytes.is_empty() {
+                            let tail = String::from_utf8_lossy(&pending_bytes);
+                            let clean_tail = tail.trim_end_matches('\r');
+                            if !clean_tail.is_empty() {
+                                if full_stdout.len() + clean_tail.len() + 1 <= MAX_STREAM_CAPTURE_BYTES {
+                                    if !full_stdout.is_empty() {
+                                        full_stdout.push('\n');
+                                    }
+                                    full_stdout.push_str(clean_tail);
+                                } else {
+                                    truncated = true;
+                                }
+                                on_line(false, clean_tail);
+                            }
+                            pending_bytes.clear();
+                        }
+                        cleanup_remote(false).await;
+                        return Ok(ExecResult {
+                            exit_code: reply.rc.unwrap_or(0),
+                            stdout: full_stdout,
+                            stderr: String::new(),
+                            duration_ms: started.elapsed().as_millis() as u64,
+                            truncated,
+                        });
+                    }
+
+                    if reply.has_more {
+                        continue;
+                    }
+                } else {
+                    consecutive_poll_errors += 1;
+                    if consecutive_poll_errors >= 12 {
+                        return Err("连续 12 次轮询远端脚本日志无有效响应，已停止等待（远端后台任务可能仍在运行）".to_string());
+                    }
+                }
+            }
+            Err(e) => {
+                if e == "Cancelled" {
+                    cleanup_remote(true).await;
+                    return Err("Cancelled".to_string());
+                }
+                consecutive_poll_errors += 1;
+                if consecutive_poll_errors == 1 {
+                    on_line(
+                        true,
+                        "[WARN] 拉取远端日志遇到短暂网络波动，正在自动断点续传...",
+                    );
+                }
+                if consecutive_poll_errors >= 12 {
+                    return Err(format!(
+                        "连续 12 次拉取远端脚本日志失败（最后错误: {e}），远端后台脚本可能仍在执行中"
+                    ));
+                }
+            }
+        }
+
+        if let Some(tok) = cancel {
+            tokio::select! {
+                _ = tok.cancelled() => {
+                    cleanup_remote(true).await;
+                    return Err("Cancelled".to_string());
+                }
+                _ = tokio::time::sleep(Duration::from_secs(2)) => {}
             }
         } else {
-            cleaned_lines.push(line);
+            tokio::time::sleep(Duration::from_secs(2)).await;
         }
     }
-    res.stdout = cleaned_lines.join("\n");
-    res.exit_code = bash_rc;
-    Ok(res)
 }
 
 #[derive(Debug, Clone, Default)]
@@ -1339,9 +1611,67 @@ pub fn base64_encode(input: &[u8]) -> String {
     out
 }
 
+/// Minimal dependency-free RFC 4648 base64 decoder.
+pub fn base64_decode(input: &str) -> Vec<u8> {
+    fn val(b: u8) -> Option<u8> {
+        match b {
+            b'A'..=b'Z' => Some(b - b'A'),
+            b'a'..=b'z' => Some(b - b'a' + 26),
+            b'0'..=b'9' => Some(b - b'0' + 52),
+            b'+' => Some(62),
+            b'/' => Some(63),
+            _ => None,
+        }
+    }
+    let mut out = Vec::with_capacity(input.len() * 3 / 4);
+    let mut buf = 0u32;
+    let mut bits = 0u8;
+    for &b in input.as_bytes() {
+        if b == b'=' {
+            break;
+        }
+        if let Some(v) = val(b) {
+            buf = (buf << 6) | (v as u32);
+            bits += 6;
+            if bits >= 8 {
+                bits -= 8;
+                out.push(((buf >> bits) & 0xFF) as u8);
+            }
+        }
+    }
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn test_base64_roundtrip() {
+        let samples = [
+            "",
+            "a",
+            "ab",
+            "abc",
+            "hello colab pulse 你好！\nline2",
+        ];
+        for s in samples {
+            let enc = base64_encode(s.as_bytes());
+            let dec = base64_decode(&enc);
+            assert_eq!(dec, s.as_bytes());
+        }
+    }
+
+    #[test]
+    fn test_parse_detached_poll_reply() {
+        let line = r#"__CP_LC_POLL__{"nextOffset":128,"hasMore":false,"done":true,"rc":0,"b64":"aGVsbG8K"}"#;
+        let parsed = parse_detached_poll_reply(line).expect("should parse poll json");
+        assert_eq!(parsed.next_offset, 128);
+        assert!(!parsed.has_more);
+        assert!(parsed.done);
+        assert_eq!(parsed.rc, Some(0));
+        assert_eq!(String::from_utf8(base64_decode(&parsed.b64)).unwrap(), "hello\n");
+    }
 
     #[test]
     fn test_extract_sync_marker() {
