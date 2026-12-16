@@ -4,6 +4,15 @@ All notable changes to **ColabPulse** will be documented in this file.
 
 ## [Unreleased]
 
+## [v1.0.7] - 2026-12-16
+
+### Fixed & Improved
+- **修复抢机轮询无卡时误报 `TIMEOUT` 且轮询变慢的问题**：
+  - 抢机调用 `colab new` 时自动注入 `COLAB_CLI_ASSIGN_RETRIES=0` 与 `COLAB_CLI_REQUEST_TIMEOUT=60`（单次超时放宽至 95 秒），关闭底层 CLI 自带的长达 190 秒的内部 3 次重试，改由 ColabPulse 统一控制多机型/多账号瀑布流轮转：Google 返回 HTTP 503 无库存时约 30 秒即可精准识别为 `CAPACITY_UNAVAILABLE（当前目标 GPU 暂无空闲库存）` 并立即切换下一个机型/账号，效率翻倍。
+  - 增加超时兜底核验：若真遇极端超时，自动查询 `colab sessions` 防止漏掉刚刚分配成功的机器造成云端孤儿扣费。
+  - 同步优化手动「新建机器实例」（`COLAB_CLI_ASSIGN_RETRIES=1`、超时 120 秒）。
+
+
 ## [v1.0.6] - 2026-12-16
 
 ### Added & Fixed

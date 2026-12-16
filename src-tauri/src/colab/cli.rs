@@ -135,11 +135,27 @@ pub async fn run_colab_for_account(
     timeout_sec: u64,
     cancel: Option<CancellationToken>,
 ) -> Result<ExecResult, String> {
+    run_colab_for_account_with_env(state, account, args, stdin_payload, &[], timeout_sec, cancel)
+        .await
+}
+
+pub async fn run_colab_for_account_with_env(
+    state: &AppState,
+    account: &AccountProfile,
+    args: &[&str],
+    stdin_payload: Option<&[u8]>,
+    extra_env: &[(&str, &str)],
+    timeout_sec: u64,
+    cancel: Option<CancellationToken>,
+) -> Result<ExecResult, String> {
     let cfg = state.get_config();
     let colab_bin = find_colab_binary(cfg.colab_bin_override.as_deref())
         .ok_or_else(|| "未检测到 Google Colab CLI (`colab`)，请先在设置页安装或指定路径。".to_string())?;
     let proxy = resolve_effective_proxy(&cfg);
-    let cmd = build_colab_command(&colab_bin, Some(account), args, proxy.as_deref());
+    let mut cmd = build_colab_command(&colab_bin, Some(account), args, proxy.as_deref());
+    for (k, v) in extra_env {
+        cmd.env(k, v);
+    }
     run_bounded_command(
         cmd,
         stdin_payload,
@@ -564,6 +580,7 @@ pub async fn get_session_browser_url(
 }
 
 /// Helper to execute `colab` with raw `ChildProcessTracker` (used by background tasks).
+#[allow(dead_code)]
 pub async fn run_colab_raw(
     colab_bin: &PathBuf,
     account: &AccountProfile,
@@ -574,7 +591,35 @@ pub async fn run_colab_raw(
     cancel: Option<CancellationToken>,
     tracker: &ChildProcessTracker,
 ) -> Result<ExecResult, String> {
-    let cmd = build_colab_command(colab_bin, Some(account), args, proxy_url);
+    run_colab_raw_with_env(
+        colab_bin,
+        account,
+        args,
+        stdin_payload,
+        proxy_url,
+        &[],
+        timeout_sec,
+        cancel,
+        tracker,
+    )
+    .await
+}
+
+pub async fn run_colab_raw_with_env(
+    colab_bin: &PathBuf,
+    account: &AccountProfile,
+    args: &[&str],
+    stdin_payload: Option<&[u8]>,
+    proxy_url: Option<&str>,
+    extra_env: &[(&str, &str)],
+    timeout_sec: u64,
+    cancel: Option<CancellationToken>,
+    tracker: &ChildProcessTracker,
+) -> Result<ExecResult, String> {
+    let mut cmd = build_colab_command(colab_bin, Some(account), args, proxy_url);
+    for (k, v) in extra_env {
+        cmd.env(k, v);
+    }
     run_bounded_command(
         cmd,
         stdin_payload,

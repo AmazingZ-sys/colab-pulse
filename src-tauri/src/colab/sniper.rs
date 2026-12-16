@@ -6,7 +6,9 @@ use tauri::{AppHandle, Emitter};
 use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
-use crate::colab::cli::{build_new_session_args, find_colab_binary, run_colab_raw};
+use crate::colab::cli::{
+    build_new_session_args, find_colab_binary, parse_sessions_output, run_colab_raw_with_env,
+};
 use crate::colab::drive::start_auto_drive_mount;
 use crate::colab::lifecycle::{execute_startup_command_with_options, StartupOptions};
 use crate::colab::models::{
@@ -142,17 +144,61 @@ pub async fn start_sniper_task(
                     );
                     let arg_refs: Vec<&str> = args_owned.iter().map(String::as_str).collect();
 
-                    let res = run_colab_raw(
+                    // Disable colab-cli's internal 3-retry exponential backoff (up to 190s) so
+                    // each attempt performs a single clean POST /tun/m/assign (~30s on 503) and
+                    // ColabPulse controls the multi-GPU / multi-account waterfall cleanly without
+                    // ever killing an in-flight retry mid-allocation.
+                    let res = run_colab_raw_with_env(
                         &colab_bin,
                         &account,
                         &arg_refs,
                         Some(b""),
                         proxy.as_deref(),
-                        75,
+                        &[
+                            ("COLAB_CLI_ASSIGN_RETRIES", "0"),
+                            ("COLAB_CLI_REQUEST_TIMEOUT", "60"),
+                        ],
+                        95,
                         Some(cancel_bg.clone()),
                         &state_bg.children,
                     )
                     .await;
+
+                    // If the CLI timed out right as Google allocated a VM, verify via `colab sessions`
+                    // so we never abandon an already-allocated runtime burning compute units.
+                    let mut allocated_after_timeout = false;
+                    if let Err(ref e) = res {
+                        if e.to_lowercase().contains("timed out") && !cancel_bg.is_cancelled() {
+                            if let Ok(chk) = run_colab_raw_with_env(
+                                &colab_bin,
+                                &account,
+                                &["sessions"],
+                                Some(b""),
+                                proxy.as_deref(),
+                                &[],
+                                20,
+                                Some(cancel_bg.clone()),
+                                &state_bg.children,
+                            )
+                            .await
+                            {
+                                if chk.exit_code == 0 {
+                                    let active = parse_sessions_output(
+                                        &account.id,
+                                        &account.email,
+                                        &chk.stdout,
+                                    );
+                                    if active.iter().any(|s| {
+                                        s.name == st.config.session_name
+                                            || (s.is_orphan
+                                                && s.hardware.eq_ignore_ascii_case(accel))
+                                    }) {
+                                        allocated_after_timeout = true;
+                                    }
+                                }
+                            }
+                        }
+                    }
 
                     match res {
                         Ok(out) if out.exit_code == 0 => {
@@ -204,6 +250,47 @@ pub async fn start_sniper_task(
                             )
                             .await;
 
+                            st.status = SniperStatus::Succeeded;
+                            st.finished_at = Some(Utc::now().to_rfc3339());
+                            save_and_emit(&app_bg, &state_bg, &st);
+                            break 'outer;
+                        }
+                        Err(_) if allocated_after_timeout => {
+                            let matched_sess = st.config.session_name.clone();
+                            st.matched_account_id = Some(account.id.clone());
+                            st.matched_accelerator = Some(accel.clone());
+                            st.matched_session_name = Some(matched_sess.clone());
+                            st.last_error = None;
+                            push_attempt_log(
+                                &mut st,
+                                attempt,
+                                &account.email,
+                                accel,
+                                "SUCCESS",
+                                format!(
+                                    "超时兜底核验发现 {} 已成功分配！（会话: {}）",
+                                    accel, matched_sess
+                                ),
+                            );
+                            st.status = SniperStatus::PostProcessing;
+                            save_and_emit(&app_bg, &state_bg, &st);
+                            state_bg.push_log(
+                                Some(&app_bg),
+                                "success",
+                                "sniper",
+                                format!(
+                                    "🎉 抢机成功（超时兜底确认）！账号 {} 已分配 {}",
+                                    account.email, accel
+                                ),
+                            );
+                            run_post_snipe_hooks(
+                                &app_bg,
+                                &state_bg,
+                                &account.id,
+                                &st.config,
+                                &cancel_bg,
+                            )
+                            .await;
                             st.status = SniperStatus::Succeeded;
                             st.finished_at = Some(Utc::now().to_rfc3339());
                             save_and_emit(&app_bg, &state_bg, &st);
@@ -441,15 +528,19 @@ fn classify_allocation_error(raw: &str) -> (&'static str, String) {
             "TOO_MANY_SESSIONS",
             "分配被拒：账号并发实例数已达上限或受临时配额限制".to_string(),
         )
-    } else if lower.contains("http 502")
-        || lower.contains("http 503")
+    } else if lower.contains("503")
+        || lower.contains("service unavailable")
+        || lower.contains("http 502")
         || lower.contains("http 504")
         || lower.contains("capacity")
         || lower.contains("temporarily unavailable")
+        || lower.contains("unavailable")
+        || lower.contains("assignment request failed")
+        || lower.contains("cannot currently connect to a gpu")
     {
         (
             "CAPACITY_UNAVAILABLE",
-            "当前目标 GPU 库存紧张或后端暂时无空闲机器，继续轮询".to_string(),
+            "当前目标 GPU 暂无空闲库存（HTTP 503），继续轮询".to_string(),
         )
     } else if lower.contains("rejected accelerator") || lower.contains("entitlement") {
         (
@@ -531,4 +622,25 @@ fn save_and_emit(app: &AppHandle, state: &AppState, st: &SniperTaskState) {
 fn send_desktop_notification(app: &AppHandle, title: &str, body: &str) {
     use tauri_plugin_notification::NotificationExt;
     let _ = app.notification().builder().title(title).body(body).show();
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_classify_allocation_error() {
+        assert_eq!(
+            classify_allocation_error("503 Server Error: Service Unavailable for url: https://colab.research.google.com/tun/m/assign").0,
+            "CAPACITY_UNAVAILABLE"
+        );
+        assert_eq!(
+            classify_allocation_error("Precondition Failed: too many active sessions").0,
+            "TOO_MANY_SESSIONS"
+        );
+        assert_eq!(
+            classify_allocation_error("Command timed out after 95s").0,
+            "TIMEOUT"
+        );
+    }
 }

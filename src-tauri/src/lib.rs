@@ -13,7 +13,7 @@ use crate::colab::accounts::{
 use crate::colab::backup::{cancel_drive_transfer, start_drive_transfer};
 use crate::colab::cli::{
     build_new_session_args, check_drive_mounted, detect_cli_environment, get_session_browser_url,
-    install_or_upgrade_cli, run_colab_for_account,
+    install_or_upgrade_cli, run_colab_for_account, run_colab_for_account_with_env,
 };
 use crate::colab::drive::{cancel_drive_mount, confirm_drive_mount, start_auto_drive_mount};
 use crate::colab::lifecycle::{
@@ -366,7 +366,19 @@ async fn create_session(
         ),
     );
 
-    let res = run_colab_for_account(&state, &account, &arg_refs, Some(b""), 90, None).await?;
+    let res = run_colab_for_account_with_env(
+        &state,
+        &account,
+        &arg_refs,
+        Some(b""),
+        &[
+            ("COLAB_CLI_ASSIGN_RETRIES", "1"),
+            ("COLAB_CLI_REQUEST_TIMEOUT", "60"),
+        ],
+        120,
+        None,
+    )
+    .await?;
     if res.exit_code != 0 {
         let err_msg = format!(
             "创建实例失败: {} {}",
