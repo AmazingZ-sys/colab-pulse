@@ -140,6 +140,10 @@ if [ -f /content/drive/MyDrive/Toonflow_Storage/restore_all.sh ]; then
 elif [ -f /content/drive/MyDrive/ComfyUI_Storage/restore_comfyui.sh ]; then
   echo "[startup] Running /content/drive/MyDrive/ComfyUI_Storage/restore_comfyui.sh ..."
   ENABLE_CLOUDFLARED=0 bash /content/drive/MyDrive/ComfyUI_Storage/restore_comfyui.sh
+  if [ -f /content/drive/MyDrive/ComfyUI_Storage/pull_workflow_models.py ]; then
+    echo "[startup] Concurrently pulling ComfyUI workflow models..."
+    python3 /content/drive/MyDrive/ComfyUI_Storage/pull_workflow_models.py
+  fi
 else
   mkdir -p /content/workspace
   echo "[startup] 未找到历史恢复脚本，基础工作目录已就绪"
@@ -186,7 +190,7 @@ pub fn builtin_lifecycle_presets() -> Vec<LifecyclePreset> {
         LifecyclePreset {
             id: "comfy-toonflow-full".to_string(),
             name: "ComfyUI + Toonflow 双端同步流（会话历史）".to_string(),
-            description: "开机推送本机 Toonflow → 远端 restore_all.sh 一键恢复 ComfyUI+Toonflow；关机远端 backup_all.sh → 等待本机 Drive 确认 BACKUP_MARKER 落盘后再停机 → 回拉本机项目。".to_string(),
+            description: "开机推送本机 Toonflow → 远端 restore_all.sh 一键恢复 ComfyUI+Toonflow 并自动并发拉取全部工作流模型；关机远端 backup_all.sh → 等待本机 Drive 确认 BACKUP_MARKER 落盘后再停机 → 回拉本机项目。".to_string(),
             startup_command: COMFY_TOONFLOW_STARTUP_CMD.to_string(),
             shutdown_command: COMFY_TOONFLOW_SHUTDOWN_CMD.to_string(),
             local_pre_boot_command: TOONFLOW_LOCAL_PRE_BOOT_CMD.to_string(),
@@ -212,6 +216,10 @@ nvidia-smi --query-gpu=name,memory.total --format=csv,noheader 2>/dev/null || tr
 if [ -f /content/drive/MyDrive/ComfyUI_Storage/restore_comfyui.sh ]; then
   echo "[startup] Running restore_comfyui.sh..."
   ENABLE_CLOUDFLARED=0 bash /content/drive/MyDrive/ComfyUI_Storage/restore_comfyui.sh
+  if [ -f /content/drive/MyDrive/ComfyUI_Storage/pull_workflow_models.py ]; then
+    echo "[startup] Concurrently pulling ComfyUI workflow models..."
+    python3 /content/drive/MyDrive/ComfyUI_Storage/pull_workflow_models.py
+  fi
 else
   echo "[startup] No restore_comfyui.sh found yet, ready for setup."
 fi"#.to_string(),

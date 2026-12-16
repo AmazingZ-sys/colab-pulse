@@ -138,8 +138,10 @@ export const LifecycleLogDrawer: React.FC<LifecycleLogDrawerProps> = ({
     }
     if (
       line.includes("[OK]") ||
+      line.includes("[OK ") ||
       line.includes("SYNC_MARKER=") ||
       line.includes("BACKUP_MARKER=") ||
+      line.includes("WORKFLOW_MODELS_ALL_READY") ||
       line.includes("RESTORE_ALL_DONE") ||
       line.includes("BACKUP_ALL_DONE")
     ) {

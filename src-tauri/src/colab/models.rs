@@ -91,7 +91,7 @@ impl Default for AppConfig {
             wait_drive_before_startup: true,
             auto_run_shutdown_before_stop: true,
             abort_stop_on_shutdown_failure: false,
-            lifecycle_timeout_sec: 900,
+            lifecycle_timeout_sec: 2400,
             telemetry_interval_sec: 5,
             theme: "dark".to_string(),
             auto_check_updates: true,

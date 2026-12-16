@@ -25,7 +25,7 @@ use crate::colab::proxy::{build_http_client, resolve_effective_proxy};
 
 pub const MAX_GLOBAL_LOGS: usize = 500;
 pub const MAX_TELEMETRY_SAMPLES_PER_SESSION: usize = 60;
-pub const MAX_TASK_LOG_LINES: usize = 160;
+pub const MAX_TASK_LOG_LINES: usize = 320;
 pub const MAX_TRANSFER_HISTORY: usize = 40;
 pub const MAX_LIFECYCLE_RUNS: usize = 20;
 

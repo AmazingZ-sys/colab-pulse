@@ -4,6 +4,15 @@ All notable changes to **ColabPulse** will be documented in this file.
 
 ## [Unreleased]
 
+## [v1.0.9] - 2026-12-16
+
+### Improved
+- **适配开机自动并发拉取全部 ComfyUI 工作流大模型**：
+  - 将默认开/关机脚本超时从 `900s`（15 分钟）提升至 **`2400s`（40 分钟）**，完整覆盖冷启动部署 ComfyUI + Toonflow 与多文件并发拉取 ~180 GB 工作流权重，避免大权重下载中途超时中断。
+  - 将单任务实时日志缓冲区由 `160` 行有界扩展至 `320` 行，完整呈现所有模型的并发下载进度、速率与完成摘要，同时在实时日志抽屉中高亮 `WORKFLOW_MODELS_ALL_READY` 与 `[OK ...]` 完成行。
+  - 同步更新内置「ComfyUI + Toonflow」和「纯 ComfyUI」开机预设，在 `restore_comfyui.sh` 路径下同样自动检测并执行 `/content/drive/MyDrive/ComfyUI_Storage/pull_workflow_models.py`。
+
+
 ## [v1.0.8] - 2026-12-16
 
 ### Fixed & Improved
