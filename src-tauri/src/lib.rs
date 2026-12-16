@@ -23,17 +23,19 @@ use crate::colab::lifecycle::{
 };
 use crate::colab::models::{
     AccountProfile, AppConfig, AppDiagnostics, AppVersionInfo, BackupProfile, CliEnvironmentInfo,
-    ColabSession, CreateSessionRequest, DriveMountState, ExecResult, LifecyclePreset, LogEntry,
-    PortForwardRule, SessionMonitorState, SniperTaskConfig, SniperTaskState, SystemMetricsSnapshot,
-    TransferDirection, TransferJobState, TunnelConfig, TunnelRuntimeState, UpdateCheckResult,
+    ColabSession, CreateSessionRequest, DriveMountState, ExecResult, LifecyclePreset,
+    LifecycleRunState, LogEntry, PortForwardRule, SessionMonitorState, SniperTaskConfig,
+    SniperTaskState, SystemMetricsSnapshot, TransferDirection, TransferJobState, TunnelConfig,
+    TunnelRuntimeState, UpdateCheckResult,
 };
 use crate::colab::monitor::{
-    probe_session_metrics_once, start_session_monitor, stop_session_monitor,
+    probe_session_metrics_and_store, start_session_monitor, stop_session_monitor,
 };
 use crate::colab::sniper::{delete_sniper_task, start_sniper_task, stop_sniper_task};
 use crate::colab::state::AppState;
 use crate::colab::tunnel::{
-    delete_tunnel, is_local_port_free, start_tunnel, stop_tunnel, upsert_tunnel_config,
+    delete_tunnel, is_local_port_free, reconcile_orphan_tunnels_on_startup, start_tunnel,
+    stop_tunnel, upsert_tunnel_config,
 };
 use crate::colab::updater::{
     check_for_updates, download_and_install_update, get_version_info, ignore_update_version,
@@ -594,6 +596,15 @@ async fn run_shutdown_command_now(
 }
 
 #[tauri::command]
+fn list_lifecycle_runs(state: State<'_, SharedState>) -> Vec<LifecycleRunState> {
+    state
+        .lifecycle_runs
+        .lock()
+        .map(|q| q.iter().cloned().collect())
+        .unwrap_or_default()
+}
+
+#[tauri::command]
 async fn run_local_hook_now(
     app: AppHandle,
     state: State<'_, SharedState>,
@@ -789,14 +800,14 @@ fn list_session_monitors(state: State<'_, SharedState>) -> Vec<SessionMonitorSta
 }
 
 #[tauri::command]
-fn start_monitor(
+async fn start_monitor(
     app: AppHandle,
     state: State<'_, SharedState>,
     account_id: String,
     session_name: String,
     interval_sec: Option<u64>,
 ) -> Result<SessionMonitorState, String> {
-    start_session_monitor(app, state.inner().clone(), account_id, session_name, interval_sec)
+    start_session_monitor(app, state.inner().clone(), account_id, session_name, interval_sec).await
 }
 
 #[tauri::command]
@@ -818,11 +829,12 @@ fn stop_monitor(
 
 #[tauri::command]
 async fn probe_monitor_once(
+    app: AppHandle,
     state: State<'_, SharedState>,
     account_id: String,
     session_name: String,
 ) -> Result<SystemMetricsSnapshot, String> {
-    probe_session_metrics_once(state.inner(), &account_id, &session_name, None).await
+    probe_session_metrics_and_store(&app, state.inner(), &account_id, &session_name).await
 }
 
 // ─── SSH Keepalive Tunnels ───────────────────────────────────────────────────
@@ -902,6 +914,12 @@ pub fn run() {
                 "system",
                 "ColabPulse 引擎初始化完成（任务注册表、环形缓冲区与进程树守护已就绪）",
             );
+            // Reconcile any leftover ColabPulse SSH tunnels from a previous crash/force-quit
+            let app_reconcile = app.handle().clone();
+            let state_reconcile = state.clone();
+            tauri::async_runtime::spawn(async move {
+                reconcile_orphan_tunnels_on_startup(app_reconcile, state_reconcile).await;
+            });
             app.manage(state);
             Ok(())
         })
@@ -940,6 +958,7 @@ pub fn run() {
             run_startup_command_now,
             run_shutdown_command_now,
             run_local_hook_now,
+            list_lifecycle_runs,
             list_sniper_tasks,
             start_sniper,
             stop_sniper,

@@ -357,6 +357,37 @@ export interface LifecyclePreset {
   localAfterStopCommand: string;
 }
 
+export type LifecycleRunKind = "startup" | "shutdown";
+
+export type LifecycleRunStage =
+  | "queued"
+  | "local_push"
+  | "waiting_drive"
+  | "waiting_sync"
+  | "remote_running"
+  | "local_verify"
+  | "stopping_vm"
+  | "local_pull"
+  | "succeeded"
+  | "failed"
+  | "cancelled";
+
+export interface LifecycleRunState {
+  runId: string;
+  kind: LifecycleRunKind;
+  accountId: string;
+  accountEmail: string;
+  sessionName: string;
+  stage: LifecycleRunStage;
+  stageLabel: string;
+  message: string;
+  startedAt: string;
+  updatedAt: string;
+  finishedAt: string | null;
+  exitCode: number | null;
+  logs: string[];
+}
+
 export interface AppVersionInfo {
   version: string;
   repoUrl: string;

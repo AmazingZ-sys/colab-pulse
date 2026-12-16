@@ -8,7 +8,7 @@ use tokio_util::sync::CancellationToken;
 use crate::colab::models::{
     AccountAuthMode, AccountProfile, CliEnvironmentInfo, ColabSession, ExecResult,
 };
-use crate::colab::process::{run_bounded_command, ChildProcessTracker};
+use crate::colab::process::{run_bounded_command, run_streaming_command, ChildProcessTracker};
 use crate::colab::proxy::{apply_proxy_env, detect_system_proxy, resolve_effective_proxy};
 use crate::colab::state::AppState;
 
@@ -146,6 +146,34 @@ pub async fn run_colab_for_account(
         Duration::from_secs(timeout_sec),
         cancel,
         &state.children,
+    )
+    .await
+}
+
+pub async fn run_colab_for_account_streaming<F>(
+    state: &AppState,
+    account: &AccountProfile,
+    args: &[&str],
+    stdin_payload: Option<&[u8]>,
+    timeout_sec: u64,
+    cancel: Option<CancellationToken>,
+    on_line: F,
+) -> Result<ExecResult, String>
+where
+    F: FnMut(bool, &str) + Send,
+{
+    let cfg = state.get_config();
+    let colab_bin = find_colab_binary(cfg.colab_bin_override.as_deref())
+        .ok_or_else(|| "未检测到 Google Colab CLI (`colab`)，请先在设置页安装或指定路径。".to_string())?;
+    let proxy = resolve_effective_proxy(&cfg);
+    let cmd = build_colab_command(&colab_bin, Some(account), args, proxy.as_deref());
+    run_streaming_command(
+        cmd,
+        stdin_payload,
+        Duration::from_secs(timeout_sec),
+        cancel,
+        &state.children,
+        on_line,
     )
     .await
 }

@@ -1,7 +1,7 @@
 {
   "name": "colab-pulse",
   "private": true,
-  "version": "1.0.3",
+  "version": "1.0.4",
   "description": "Cross-platform desktop manager for Google Colab CLI with multi-account control, GPU sniper, auto Drive mount, backup/restore progress, lifecycle commands, live telemetry, and keepalive SSH tunnels.",
   "type": "module",
   "scripts": {

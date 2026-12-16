@@ -13,6 +13,7 @@ import type {
   DriveMountState,
   ExecResult,
   LifecyclePreset,
+  LifecycleRunState,
   LogEntry,
   SessionMonitorState,
   SniperTaskConfig,
@@ -119,6 +120,7 @@ export const api = {
     }),
   runLocalHookNow: (script: string) =>
     invoke<ExecResult>("run_local_hook_now", { script }),
+  listLifecycleRuns: () => invoke<LifecycleRunState[]>("list_lifecycle_runs"),
 
   // Sniper / Polling
   listSniperTasks: () => invoke<SniperTaskState[]>("list_sniper_tasks"),

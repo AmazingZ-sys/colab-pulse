@@ -206,9 +206,81 @@ pub async fn probe_session_metrics_once(
     Ok(snap)
 }
 
+/// Perform a single telemetry probe, store it in bounded history (without forcing continuous
+/// polling on), and immediately push a `telemetry-updated` event to the frontend.
+pub async fn probe_session_metrics_and_store(
+    app: &AppHandle,
+    state: &Arc<AppState>,
+    account_id: &str,
+    session_name: &str,
+) -> Result<SystemMetricsSnapshot, String> {
+    let key = format!("{account_id}::{session_name}");
+    let default_interval = state.get_config().telemetry_interval_sec.clamp(3, 60);
+    let probe = probe_session_metrics_once(state, account_id, session_name, None).await;
+
+    let (snapshot_to_emit, ret) = match probe {
+        Ok(snap) => {
+            let emitted = state.telemetry.lock().ok().map(|mut map| {
+                let store = map.entry(key.clone()).or_insert_with(|| SessionTelemetryStore {
+                    account_id: account_id.to_string(),
+                    session_name: session_name.to_string(),
+                    active: false,
+                    interval_sec: default_interval,
+                    last_error: None,
+                    history: BoundedRing::new(MAX_TELEMETRY_SAMPLES_PER_SESSION),
+                });
+                store.last_error = None;
+                store.history.push(snap.clone());
+                SessionMonitorState {
+                    key: key.clone(),
+                    account_id: store.account_id.clone(),
+                    session_name: store.session_name.clone(),
+                    active: store.active,
+                    interval_sec: store.interval_sec,
+                    last_error: store.last_error.clone(),
+                    latest: store.history.back().cloned(),
+                    history: store.history.to_vec(),
+                }
+            });
+            (emitted, Ok(snap))
+        }
+        Err(e) => {
+            let emitted = state.telemetry.lock().ok().map(|mut map| {
+                let store = map.entry(key.clone()).or_insert_with(|| SessionTelemetryStore {
+                    account_id: account_id.to_string(),
+                    session_name: session_name.to_string(),
+                    active: false,
+                    interval_sec: default_interval,
+                    last_error: Some(e.clone()),
+                    history: BoundedRing::new(MAX_TELEMETRY_SAMPLES_PER_SESSION),
+                });
+                store.last_error = Some(e.clone());
+                SessionMonitorState {
+                    key: key.clone(),
+                    account_id: store.account_id.clone(),
+                    session_name: store.session_name.clone(),
+                    active: store.active,
+                    interval_sec: store.interval_sec,
+                    last_error: store.last_error.clone(),
+                    latest: store.history.back().cloned(),
+                    history: store.history.to_vec(),
+                }
+            });
+            (emitted, Err(e))
+        }
+    };
+
+    if let Some(st) = snapshot_to_emit {
+        let _ = app.emit("telemetry-updated", &st);
+    }
+    ret
+}
+
 /// Start periodic real-time system telemetry monitoring for a Colab session.
+/// Must be `async` so Tauri executes it inside the Tokio runtime (calling `tokio::spawn`
+/// from a sync `#[tauri::command]` panics on the main thread).
 /// Stores strictly bounded ring buffer (max 60 samples) to guarantee zero memory growth.
-pub fn start_session_monitor(
+pub async fn start_session_monitor(
     app: AppHandle,
     state: Arc<AppState>,
     account_id: String,
@@ -346,6 +418,9 @@ pub fn start_session_monitor(
             latest: None,
             history: Vec::new(),
         });
+
+    // Immediately notify UI so the toggle button switches to "暂停监控" without waiting for first probe.
+    let _ = app.emit("telemetry-updated", &snapshot);
 
     Ok(snapshot)
 }

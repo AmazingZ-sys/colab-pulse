@@ -1,19 +1,129 @@
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
+use chrono::Utc;
 use tauri::AppHandle;
 use tokio::process::Command;
 use tokio_util::sync::CancellationToken;
+use uuid::Uuid;
 
-use crate::colab::cli::{check_drive_mounted, run_colab_for_account};
+use crate::colab::cli::{
+    check_drive_mounted, run_colab_for_account, run_colab_for_account_streaming,
+};
 use crate::colab::drive::{find_active_drive_mount_id, wait_for_drive_mount_ready};
 use crate::colab::models::{
-    ExecResult, LifecyclePreset, DEFAULT_SHUTDOWN_COMMAND, DEFAULT_STARTUP_COMMAND,
+    ExecResult, LifecyclePreset, LifecycleRunKind, LifecycleRunStage, LifecycleRunState,
+    DEFAULT_SHUTDOWN_COMMAND, DEFAULT_STARTUP_COMMAND,
 };
-use crate::colab::process::run_bounded_command;
+use crate::colab::process::{run_bounded_command, run_streaming_command};
 use crate::colab::proxy::{apply_proxy_env, resolve_effective_proxy};
-use crate::colab::state::AppState;
+use crate::colab::state::{AppState, MAX_TASK_LOG_LINES};
 use crate::colab::tunnel::stop_tunnels_for_session;
+
+struct LifecycleRunTracker<'a> {
+    app: &'a AppHandle,
+    state: &'a Arc<AppState>,
+    run: LifecycleRunState,
+    last_emit: Instant,
+}
+
+impl<'a> LifecycleRunTracker<'a> {
+    fn new(
+        app: &'a AppHandle,
+        state: &'a Arc<AppState>,
+        kind: LifecycleRunKind,
+        account_id: &str,
+        account_email: &str,
+        session_name: &str,
+        stage_label: &str,
+        message: impl Into<String>,
+    ) -> Self {
+        let now = Utc::now().to_rfc3339();
+        let msg = message.into();
+        let run = LifecycleRunState {
+            run_id: format!("lc_{}", &Uuid::new_v4().simple().to_string()[..10]),
+            kind,
+            account_id: account_id.to_string(),
+            account_email: account_email.to_string(),
+            session_name: session_name.to_string(),
+            stage: LifecycleRunStage::Queued,
+            stage_label: stage_label.to_string(),
+            message: msg.clone(),
+            started_at: now.clone(),
+            updated_at: now,
+            finished_at: None,
+            exit_code: None,
+            logs: vec![format!("[{stage_label}] {msg}")],
+        };
+        state.upsert_lifecycle_run(Some(app), run.clone());
+        Self {
+            app,
+            state,
+            run,
+            last_emit: Instant::now(),
+        }
+    }
+
+    fn set_stage(
+        &mut self,
+        stage: LifecycleRunStage,
+        stage_label: &str,
+        message: impl Into<String>,
+    ) {
+        let msg = message.into();
+        self.run.stage = stage;
+        self.run.stage_label = stage_label.to_string();
+        self.run.message = msg.clone();
+        self.run.updated_at = Utc::now().to_rfc3339();
+        self.append_log_raw(format!("── [{stage_label}] {msg} ──"));
+        self.flush_now();
+    }
+
+    fn push_line(&mut self, line: &str) {
+        let trimmed = line.trim_end_matches('\r');
+        if trimmed.trim().is_empty() || trimmed.trim().starts_with("__COLABPULSE_RC__=") {
+            return;
+        }
+        self.append_log_raw(trimmed.to_string());
+        self.run.updated_at = Utc::now().to_rfc3339();
+        if self.last_emit.elapsed() >= Duration::from_millis(120) {
+            self.flush_now();
+        }
+    }
+
+    fn finish(
+        &mut self,
+        stage: LifecycleRunStage,
+        stage_label: &str,
+        message: impl Into<String>,
+        exit_code: Option<i32>,
+    ) {
+        let msg = message.into();
+        let now = Utc::now().to_rfc3339();
+        self.run.stage = stage;
+        self.run.stage_label = stage_label.to_string();
+        self.run.message = msg.clone();
+        self.run.updated_at = now.clone();
+        self.run.finished_at = Some(now);
+        self.run.exit_code = exit_code;
+        self.append_log_raw(format!("=== [{stage_label}] {msg} ==="));
+        self.flush_now();
+    }
+
+    fn append_log_raw(&mut self, line: String) {
+        if self.run.logs.len() >= MAX_TASK_LOG_LINES {
+            let drop_n = self.run.logs.len() - MAX_TASK_LOG_LINES + 1;
+            self.run.logs.drain(0..drop_n);
+        }
+        self.run.logs.push(line);
+    }
+
+    fn flush_now(&mut self) {
+        self.last_emit = Instant::now();
+        self.state
+            .upsert_lifecycle_run(Some(self.app), self.run.clone());
+    }
+}
 
 pub const COMFY_TOONFLOW_STARTUP_CMD: &str = r#"echo "=== ColabPulse Startup: ComfyUI + Toonflow ==="
 nvidia-smi --query-gpu=name,memory.total,driver_version --format=csv,noheader 2>/dev/null || echo "CPU / TPU Runtime"
@@ -203,6 +313,60 @@ pub async fn run_local_shell_script(
     .await
 }
 
+async fn run_local_shell_script_streaming<F>(
+    state: &Arc<AppState>,
+    script: &str,
+    extra_env: &[(&str, &str)],
+    timeout_sec: u64,
+    cancel: Option<CancellationToken>,
+    on_line: F,
+) -> Result<ExecResult, String>
+where
+    F: FnMut(bool, &str) + Send,
+{
+    if script.trim().is_empty() {
+        return Ok(ExecResult {
+            exit_code: 0,
+            stdout: String::new(),
+            stderr: String::new(),
+            duration_ms: 0,
+            truncated: false,
+        });
+    }
+
+    let cfg = state.get_config();
+    let proxy = resolve_effective_proxy(&cfg);
+
+    #[cfg(target_os = "windows")]
+    let mut cmd = {
+        let mut c = Command::new("powershell");
+        c.args(["-NoProfile", "-Command", script]);
+        c
+    };
+
+    #[cfg(not(target_os = "windows"))]
+    let mut cmd = {
+        let mut c = Command::new("bash");
+        c.args(["-lc", script]);
+        c
+    };
+
+    apply_proxy_env(&mut cmd, proxy.as_deref());
+    for (k, v) in extra_env {
+        cmd.env(k, v);
+    }
+
+    run_streaming_command(
+        cmd,
+        None,
+        Duration::from_secs(timeout_sec.clamp(10, 600)),
+        cancel,
+        &state.children,
+        on_line,
+    )
+    .await
+}
+
 /// Execute an arbitrary shell script (multi-line bash) safely inside a Colab VM via `colab exec`.
 pub async fn run_remote_shell_script(
     state: &Arc<AppState>,
@@ -258,6 +422,73 @@ print(f"__COLABPULSE_RC__={{rc}}", flush=True)
         Some(py_wrapper.as_bytes()),
         cli_timeout,
         cancel.cloned(),
+    )
+    .await?;
+
+    let mut bash_rc = res.exit_code;
+    let mut cleaned_lines = Vec::new();
+    for line in res.stdout.lines() {
+        if let Some(rc_str) = line.trim().strip_prefix("__COLABPULSE_RC__=") {
+            if let Ok(parsed) = rc_str.trim().parse::<i32>() {
+                bash_rc = parsed;
+            }
+        } else {
+            cleaned_lines.push(line);
+        }
+    }
+    res.stdout = cleaned_lines.join("\n");
+    res.exit_code = bash_rc;
+    Ok(res)
+}
+
+async fn run_remote_shell_script_streaming<F>(
+    state: &Arc<AppState>,
+    account_id: &str,
+    session_name: &str,
+    script: &str,
+    timeout_sec: u64,
+    cancel: Option<&CancellationToken>,
+    on_line: F,
+) -> Result<ExecResult, String>
+where
+    F: FnMut(bool, &str) + Send,
+{
+    let account = state.find_account(account_id)?;
+    let encoded = base64_encode(script.as_bytes());
+    let timeout = timeout_sec.clamp(10, 600);
+
+    let py_wrapper = format!(
+        r#"import base64, subprocess, sys
+script = base64.b64decode("{encoded}").decode("utf-8", errors="replace")
+proc = subprocess.Popen(
+    ["bash", "-lc", script],
+    stdout=subprocess.PIPE,
+    stderr=subprocess.STDOUT,
+    text=True,
+    bufsize=1,
+)
+try:
+    for line in proc.stdout:
+        sys.stdout.write(line)
+        sys.stdout.flush()
+    rc = proc.wait(timeout={timeout})
+except subprocess.TimeoutExpired:
+    proc.kill()
+    print("[colabpulse] SCRIPT_TIMEOUT", flush=True)
+    rc = 124
+print(f"__COLABPULSE_RC__={{rc}}", flush=True)
+"#
+    );
+
+    let cli_timeout = timeout + 20;
+    let mut res = run_colab_for_account_streaming(
+        state,
+        &account,
+        &["exec", "-s", session_name, "--timeout", &timeout.to_string()],
+        Some(py_wrapper.as_bytes()),
+        cli_timeout,
+        cancel.cloned(),
+        on_line,
     )
     .await?;
 
@@ -564,18 +795,34 @@ pub async fn execute_startup_command_with_options(
         .unwrap_or_else(|| "/content/drive".to_string());
     let cancel_ref = options.cancel.as_ref();
 
+    let mut tracker = LifecycleRunTracker::new(
+        app,
+        state,
+        LifecycleRunKind::Startup,
+        account_id,
+        &account.email,
+        session_name,
+        "准备启动",
+        format!("开始执行会话 {session_name} 的开机同步与恢复流水线..."),
+    );
+
     let mut sections: Vec<String> = Vec::new();
     let mut sync_marker: Option<String> = None;
 
     // Stage 1: Run local pre-boot push hook FIRST (overlaps upload latency with browser Drive OAuth)
     if cfg.enable_local_hooks && !cfg.local_pre_boot_command.trim().is_empty() {
+        tracker.set_stage(
+            LifecycleRunStage::LocalPush,
+            "1/4 本机前置推送",
+            "正在执行本机开机前置命令（推送本机 Toonflow 工作区至 Google Drive）...",
+        );
         state.push_log(
             Some(app),
             "info",
             "lifecycle",
             format!("执行本机开机前置命令 ({session_name})..."),
         );
-        match run_local_shell_script(
+        match run_local_shell_script_streaming(
             state,
             &cfg.local_pre_boot_command,
             &[
@@ -583,6 +830,8 @@ pub async fn execute_startup_command_with_options(
                 ("COLAB_ACCOUNT_EMAIL", &account.email),
             ],
             timeout,
+            cancel_ref.cloned(),
+            |_, line| tracker.push_line(line),
         )
         .await
         {
@@ -595,26 +844,25 @@ pub async fn execute_startup_command_with_options(
                     sections.push(format!("--- 本机开机前置输出 ---\n{combined}"));
                 }
                 if lr.exit_code != 0 {
-                    state.push_log(
-                        Some(app),
-                        "warn",
-                        "lifecycle",
-                        format!(
-                            "本机开机前置命令返回非零退出码 {}，将继续后续流程",
-                            lr.exit_code
-                        ),
+                    let msg = format!(
+                        "本机开机前置命令返回非零退出码 {}，将继续后续流程",
+                        lr.exit_code
                     );
+                    tracker.push_line(&format!("[WARN] {msg}"));
+                    state.push_log(Some(app), "warn", "lifecycle", msg);
                 } else if let Some(ref marker) = sync_marker {
                     let short: String = marker.chars().take(12).collect();
-                    state.push_log(
-                        Some(app),
-                        "success",
-                        "lifecycle",
-                        format!("本机开机推送完成，已捕获 SYNC_MARKER={short}..."),
-                    );
+                    let msg = format!("本机开机推送完成，已捕获 SYNC_MARKER={short}...");
+                    tracker.push_line(&format!("[OK] {msg}"));
+                    state.push_log(Some(app), "success", "lifecycle", msg);
                 }
             }
             Err(e) => {
+                if e == "Cancelled" {
+                    tracker.finish(LifecycleRunStage::Cancelled, "已取消", "开机流程已取消", None);
+                    return Err("开机流程已取消".to_string());
+                }
+                tracker.push_line(&format!("[WARN] 本机开机前置命令执行异常：{e}"));
                 state.push_log(
                     Some(app),
                     "warn",
@@ -628,6 +876,7 @@ pub async fn execute_startup_command_with_options(
 
     if let Some(tok) = cancel_ref {
         if tok.is_cancelled() {
+            tracker.finish(LifecycleRunStage::Cancelled, "已取消", "开机流程已取消", None);
             return Err("开机流程已取消".to_string());
         }
     }
@@ -635,11 +884,16 @@ pub async fn execute_startup_command_with_options(
     // Stage 2: Wait for Google Drive mount to finish before touching /content/drive/MyDrive
     let mut drive_confirmed_mounted = false;
     if options.wait_for_drive {
+        tracker.set_stage(
+            LifecycleRunStage::WaitingDrive,
+            "2/4 等待挂载 Drive",
+            format!("正在等待 {mount_path}/MyDrive 完成挂载（若弹出授权页请在浏览器点击允许）..."),
+        );
         let mount_id = options
             .drive_mount_id
             .clone()
             .or_else(|| find_active_drive_mount_id(state, account_id, session_name));
-        let mounted = wait_for_drive_mount_ready(
+        let mounted = match wait_for_drive_mount_ready(
             app,
             state,
             mount_id.as_deref(),
@@ -649,15 +903,29 @@ pub async fn execute_startup_command_with_options(
             480,
             cancel_ref,
         )
-        .await?;
+        .await
+        {
+            Ok(v) => v,
+            Err(e) => {
+                let stage = if e.contains("取消") {
+                    LifecycleRunStage::Cancelled
+                } else {
+                    LifecycleRunStage::Failed
+                };
+                tracker.finish(stage, "挂载未完成", &e, Some(1));
+                return Err(e);
+            }
+        };
         drive_confirmed_mounted = mounted;
         if !mounted {
             let msg = format!(
                 "会话 {session_name} 尚未挂载 Google Drive ({mount_path}/MyDrive)，已跳过依赖 Drive 的开机脚本"
             );
             state.push_log(Some(app), "warn", "lifecycle", &msg);
+            tracker.finish(LifecycleRunStage::Failed, "未挂载 Drive", &msg, Some(1));
             return Err(msg);
         }
+        tracker.push_line(&format!("[OK] Google Drive 已就绪 ({mount_path}/MyDrive)"));
     }
 
     // Stage 3: If local push emitted SYNC_MARKER, verify remote Colab DriveFS received it
@@ -670,7 +938,13 @@ pub async fn execute_startup_command_with_options(
                 .unwrap_or(false)
         };
         if can_verify {
-            let verify_summary = wait_for_remote_sync_marker(
+            let short: String = marker.chars().take(12).collect();
+            tracker.set_stage(
+                LifecycleRunStage::WaitingSync,
+                "3/4 校验远端同步",
+                format!("正在等待远端 Colab DriveFS 同步到最新文件 (SYNC_MARKER={short}...)"),
+            );
+            let verify_summary = match wait_for_remote_sync_marker(
                 app,
                 state,
                 account_id,
@@ -680,27 +954,43 @@ pub async fn execute_startup_command_with_options(
                 timeout.max(180),
                 cancel_ref,
             )
-            .await?;
+            .await
+            {
+                Ok(s) => s,
+                Err(e) => {
+                    let stage = if e.contains("取消") {
+                        LifecycleRunStage::Cancelled
+                    } else {
+                        LifecycleRunStage::Failed
+                    };
+                    tracker.finish(stage, "远端同步超时", &e, Some(1));
+                    return Err(e);
+                }
+            };
+            tracker.push_line(&format!("[OK] {verify_summary}"));
             sections.push(format!("--- 远端 DriveFS 同步校验 ---\n{verify_summary}"));
         } else {
-            state.push_log(
-                Some(app),
-                "warn",
-                "lifecycle",
-                format!(
-                    "检测到 SYNC_MARKER，但会话 {session_name} 尚未挂载 {mount_path}/MyDrive，跳过远端 DriveFS 同步等待"
-                ),
+            let msg = format!(
+                "检测到 SYNC_MARKER，但会话 {session_name} 尚未挂载 {mount_path}/MyDrive，跳过远端 DriveFS 同步等待"
             );
+            tracker.push_line(&format!("[WARN] {msg}"));
+            state.push_log(Some(app), "warn", "lifecycle", msg);
         }
     }
 
     if let Some(tok) = cancel_ref {
         if tok.is_cancelled() {
+            tracker.finish(LifecycleRunStage::Cancelled, "已取消", "开机流程已取消", None);
             return Err("开机流程已取消".to_string());
         }
     }
 
-    // Stage 4: Execute remote VM startup script
+    // Stage 4: Execute remote VM startup script with live line-by-line streaming!
+    tracker.set_stage(
+        LifecycleRunStage::RemoteRunning,
+        "4/4 执行远端开机脚本",
+        format!("正在会话 {session_name} 上运行远端开机终端命令（实时输出日志）..."),
+    );
     state.push_log(
         Some(app),
         "info",
@@ -708,33 +998,46 @@ pub async fn execute_startup_command_with_options(
         format!("正在会话 {session_name} 上执行远端开机终端命令..."),
     );
 
-    let mut res = run_remote_shell_script_cancellable(
+    let mut res = match run_remote_shell_script_streaming(
         state,
         account_id,
         session_name,
         &script,
         timeout,
         cancel_ref,
+        |_, line| tracker.push_line(line),
     )
-    .await?;
+    .await
+    {
+        Ok(r) => r,
+        Err(e) => {
+            let stage = if e == "Cancelled" {
+                LifecycleRunStage::Cancelled
+            } else {
+                LifecycleRunStage::Failed
+            };
+            tracker.finish(stage, "执行异常", &e, Some(-1));
+            return Err(e);
+        }
+    };
+
     sections.push(format!("--- 远端 VM 开机输出 ---\n{}", res.stdout.trim()));
     if sections.len() > 1 {
         res.stdout = sections.join("\n\n");
     }
     if res.exit_code == 0 {
-        state.push_log(
-            Some(app),
-            "success",
-            "lifecycle",
-            format!("会话 {session_name} 开机命令执行成功 ({} ms)", res.duration_ms),
-        );
+        let msg = format!("会话 {session_name} 开机命令执行成功 ({} ms)", res.duration_ms);
+        tracker.finish(LifecycleRunStage::Succeeded, "开机恢复完成", &msg, Some(0));
+        state.push_log(Some(app), "success", "lifecycle", msg);
     } else {
-        state.push_log(
-            Some(app),
-            "warn",
-            "lifecycle",
-            format!("会话 {session_name} 开机命令退出码 {}", res.exit_code),
+        let msg = format!("会话 {session_name} 开机命令退出码 {}", res.exit_code);
+        tracker.finish(
+            LifecycleRunStage::Failed,
+            "开机脚本报错",
+            &msg,
+            Some(res.exit_code),
         );
+        state.push_log(Some(app), "warn", "lifecycle", msg);
     }
     Ok(res)
 }
@@ -756,24 +1059,42 @@ pub async fn graceful_stop_session(
     let cfg = state.get_config();
     let account = state.find_account(account_id)?;
 
+    let mut tracker = LifecycleRunTracker::new(
+        app,
+        state,
+        LifecycleRunKind::Shutdown,
+        account_id,
+        &account.email,
+        session_name,
+        "准备关机",
+        format!("开始对会话 {session_name} 执行优雅关机流程..."),
+    );
+
     let mut sections: Vec<String> = Vec::new();
     let mut backup_marker = String::new();
 
     if run_shutdown_script {
         let script = resolve_shutdown_command(state, account_id);
         if !script.trim().is_empty() {
+            tracker.set_stage(
+                LifecycleRunStage::RemoteRunning,
+                "1/4 远端备份刷盘",
+                format!("正在会话 {session_name} 上执行远端关机备份命令..."),
+            );
             state.push_log(
                 Some(app),
                 "info",
                 "lifecycle",
                 format!("关机前正在会话 {session_name} 上执行远端关机备份命令..."),
             );
-            match run_remote_shell_script(
+            match run_remote_shell_script_streaming(
                 state,
                 account_id,
                 session_name,
                 &script,
                 cfg.lifecycle_timeout_sec,
+                None,
+                |_, line| tracker.push_line(line),
             )
             .await
             {
@@ -789,6 +1110,12 @@ pub async fn graceful_stop_session(
                             "远端关机命令返回错误码 {}，按安全策略已中止停机！\n{}",
                             out.exit_code, out.stdout
                         );
+                        tracker.finish(
+                            LifecycleRunStage::Failed,
+                            "关机备份失败（已中止停机）",
+                            &msg,
+                            Some(out.exit_code),
+                        );
                         state.push_log(Some(app), "error", "lifecycle", &msg);
                         return Err(msg);
                     }
@@ -796,9 +1123,16 @@ pub async fn graceful_stop_session(
                 Err(e) => {
                     if cfg.abort_stop_on_shutdown_failure {
                         let msg = format!("远端关机命令执行异常（已中止停机）：{e}");
+                        tracker.finish(
+                            LifecycleRunStage::Failed,
+                            "关机备份异常（已中止停机）",
+                            &msg,
+                            Some(-1),
+                        );
                         state.push_log(Some(app), "error", "lifecycle", &msg);
                         return Err(msg);
                     }
+                    tracker.push_line(&format!("[WARN] 远端关机命令异常，继续停机: {e}"));
                     state.push_log(
                         Some(app),
                         "warn",
@@ -811,6 +1145,18 @@ pub async fn graceful_stop_session(
 
         // Run local before-stop verification hook (e.g. wait for Mac Google Drive Desktop BACKUP_MARKER)
         if cfg.enable_local_hooks && !cfg.local_before_stop_command.trim().is_empty() {
+            tracker.set_stage(
+                LifecycleRunStage::LocalVerify,
+                "2/4 本机落盘核验",
+                format!(
+                    "等待本机 Google Drive 确认落盘 (marker={})...",
+                    if backup_marker.is_empty() {
+                        "none"
+                    } else {
+                        &backup_marker
+                    }
+                ),
+            );
             state.push_log(
                 Some(app),
                 "info",
@@ -820,7 +1166,7 @@ pub async fn graceful_stop_session(
                     if backup_marker.is_empty() { "none" } else { &backup_marker }
                 ),
             );
-            match run_local_shell_script(
+            match run_local_shell_script_streaming(
                 state,
                 &cfg.local_before_stop_command,
                 &[
@@ -829,6 +1175,8 @@ pub async fn graceful_stop_session(
                     ("COLAB_BACKUP_MARKER", &backup_marker),
                 ],
                 cfg.lifecycle_timeout_sec.max(260),
+                None,
+                |_, line| tracker.push_line(line),
             )
             .await
             {
@@ -847,6 +1195,12 @@ pub async fn graceful_stop_session(
                             "本机落盘校验未通过 (Exit={})，已中止停机以防 Drive 缓存丢失！\n{}\n{}",
                             lr.exit_code, lr.stdout, lr.stderr
                         );
+                        tracker.finish(
+                            LifecycleRunStage::Failed,
+                            "本机落盘校验失败（已中止停机）",
+                            &msg,
+                            Some(lr.exit_code),
+                        );
                         state.push_log(Some(app), "error", "lifecycle", &msg);
                         return Err(msg);
                     }
@@ -854,6 +1208,12 @@ pub async fn graceful_stop_session(
                 Err(e) => {
                     if cfg.abort_stop_on_shutdown_failure {
                         let msg = format!("本机落盘校验超时或异常（已中止停机）：{e}");
+                        tracker.finish(
+                            LifecycleRunStage::Failed,
+                            "本机校验超时（已中止停机）",
+                            &msg,
+                            Some(-1),
+                        );
                         state.push_log(Some(app), "error", "lifecycle", &msg);
                         return Err(msg);
                     }
@@ -880,6 +1240,12 @@ pub async fn graceful_stop_session(
     // Stop active SSH tunnels bound to this session
     stop_tunnels_for_session(app, state, account_id, session_name);
 
+    tracker.set_stage(
+        LifecycleRunStage::StoppingVm,
+        "3/4 停止 Colab VM",
+        format!("正在停止监控与 SSH 隧道，并调用 colab stop -s {session_name} 结束计费..."),
+    );
+
     // Stop Colab VM
     let mut stop_res = run_colab_for_account(
         state,
@@ -890,6 +1256,7 @@ pub async fn graceful_stop_session(
         None,
     )
     .await?;
+    tracker.push_line(stop_res.stdout.trim());
     sections.push(format!("--- Colab 停机结果 ---\n{}", stop_res.stdout.trim()));
 
     // Run local after-stop pull hook (e.g. sync Drive back to local Toonflow workspace)
@@ -898,13 +1265,18 @@ pub async fn graceful_stop_session(
         && cfg.enable_local_hooks
         && !cfg.local_after_stop_command.trim().is_empty()
     {
+        tracker.set_stage(
+            LifecycleRunStage::LocalPull,
+            "4/4 回拉本机数据",
+            "正在从 Google Drive 拉取最新项目与素材回本机 Toonflow...",
+        );
         state.push_log(
             Some(app),
             "info",
             "lifecycle",
             "执行本机停机后回拉同步命令...",
         );
-        if let Ok(pr) = run_local_shell_script(
+        if let Ok(pr) = run_local_shell_script_streaming(
             state,
             &cfg.local_after_stop_command,
             &[
@@ -913,6 +1285,8 @@ pub async fn graceful_stop_session(
                 ("COLAB_BACKUP_MARKER", &backup_marker),
             ],
             cfg.lifecycle_timeout_sec,
+            None,
+            |_, line| tracker.push_line(line),
         )
         .await
         {
@@ -923,19 +1297,18 @@ pub async fn graceful_stop_session(
     stop_res.stdout = sections.join("\n\n");
 
     if stop_res.exit_code == 0 {
-        state.push_log(
-            Some(app),
-            "success",
-            "lifecycle",
-            format!("会话 {session_name} 已安全停止并释放计费"),
-        );
+        let msg = format!("会话 {session_name} 已安全停止并释放计费");
+        tracker.finish(LifecycleRunStage::Succeeded, "优雅关机完成", &msg, Some(0));
+        state.push_log(Some(app), "success", "lifecycle", msg);
     } else {
-        state.push_log(
-            Some(app),
-            "error",
-            "lifecycle",
-            format!("停止会话 {session_name} 失败: {}", stop_res.stderr.trim()),
+        let msg = format!("停止会话 {session_name} 失败: {}", stop_res.stderr.trim());
+        tracker.finish(
+            LifecycleRunStage::Failed,
+            "停机失败",
+            &msg,
+            Some(stop_res.exit_code),
         );
+        state.push_log(Some(app), "error", "lifecycle", msg);
     }
 
     Ok(stop_res)

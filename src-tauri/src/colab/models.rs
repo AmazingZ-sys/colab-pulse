@@ -565,3 +565,44 @@ pub struct UpdateProgressEvent {
     pub percent: Option<f64>,
     pub message: String,
 }
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum LifecycleRunKind {
+    Startup,
+    Shutdown,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum LifecycleRunStage {
+    Queued,
+    LocalPush,
+    WaitingDrive,
+    WaitingSync,
+    RemoteRunning,
+    LocalVerify,
+    StoppingVm,
+    LocalPull,
+    Succeeded,
+    Failed,
+    Cancelled,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct LifecycleRunState {
+    pub run_id: String,
+    pub kind: LifecycleRunKind,
+    pub account_id: String,
+    pub account_email: String,
+    pub session_name: String,
+    pub stage: LifecycleRunStage,
+    pub stage_label: String,
+    pub message: String,
+    pub started_at: String,
+    pub updated_at: String,
+    pub finished_at: Option<String>,
+    pub exit_code: Option<i32>,
+    pub logs: Vec<String>,
+}

@@ -17,8 +17,8 @@ use tokio_util::sync::CancellationToken;
 
 use crate::colab::models::{
     AccountProfile, ActiveTaskInfo, AppConfig, AppDiagnostics, BackupProfile, DriveMountState,
-    LogEntry, SessionMonitorState, SniperTaskState, SystemMetricsSnapshot, TransferJobState,
-    TransferMode, TunnelConfig, TunnelRuntimeState, TunnelStatus,
+    LifecycleRunState, LogEntry, SessionMonitorState, SniperTaskState, SystemMetricsSnapshot,
+    TransferJobState, TransferMode, TunnelConfig, TunnelRuntimeState, TunnelStatus,
 };
 use crate::colab::process::ChildProcessTracker;
 use crate::colab::proxy::{build_http_client, resolve_effective_proxy};
@@ -27,6 +27,7 @@ pub const MAX_GLOBAL_LOGS: usize = 500;
 pub const MAX_TELEMETRY_SAMPLES_PER_SESSION: usize = 60;
 pub const MAX_TASK_LOG_LINES: usize = 160;
 pub const MAX_TRANSFER_HISTORY: usize = 40;
+pub const MAX_LIFECYCLE_RUNS: usize = 20;
 
 /// Strict fixed-capacity ring buffer preventing unbounded heap growth.
 #[derive(Debug, Clone)]
@@ -211,6 +212,7 @@ pub struct AppState {
     pub drive_mounts: Mutex<HashMap<String, DriveMountState>>,
     pub drive_controls: Mutex<HashMap<String, ActiveDriveMountControl>>,
     pub transfer_jobs: Mutex<VecDeque<TransferJobState>>,
+    pub lifecycle_runs: Mutex<VecDeque<LifecycleRunState>>,
     pub telemetry: Mutex<HashMap<String, SessionTelemetryStore>>,
     pub global_logs: Mutex<BoundedRing<LogEntry>>,
     pub next_log_id: AtomicU64,
@@ -271,6 +273,7 @@ impl AppState {
             drive_mounts: Mutex::new(HashMap::new()),
             drive_controls: Mutex::new(HashMap::new()),
             transfer_jobs: Mutex::new(VecDeque::with_capacity(MAX_TRANSFER_HISTORY)),
+            lifecycle_runs: Mutex::new(VecDeque::with_capacity(MAX_LIFECYCLE_RUNS)),
             telemetry: Mutex::new(HashMap::new()),
             global_logs: Mutex::new(BoundedRing::new(MAX_GLOBAL_LOGS)),
             next_log_id: AtomicU64::new(1),
@@ -394,6 +397,22 @@ impl AppState {
         }
     }
 
+    pub fn upsert_lifecycle_run(&self, app: Option<&AppHandle>, run: LifecycleRunState) {
+        if let Ok(mut runs) = self.lifecycle_runs.lock() {
+            if let Some(existing) = runs.iter_mut().find(|r| r.run_id == run.run_id) {
+                *existing = run.clone();
+            } else {
+                if runs.len() >= MAX_LIFECYCLE_RUNS {
+                    runs.pop_back();
+                }
+                runs.push_front(run.clone());
+            }
+        }
+        if let Some(handle) = app {
+            let _ = handle.emit("lifecycle-updated", &run);
+        }
+    }
+
     pub fn get_session_monitors(&self) -> Vec<SessionMonitorState> {
         self.telemetry
             .lock()
@@ -447,6 +466,10 @@ impl AppState {
                 )
             });
             jobs.shrink_to_fit();
+        }
+        if let Ok(mut runs) = self.lifecycle_runs.lock() {
+            runs.retain(|r| r.finished_at.is_none());
+            runs.shrink_to_fit();
         }
         if let Ok(mut mounts) = self.drive_mounts.lock() {
             mounts.retain(|_, m| {

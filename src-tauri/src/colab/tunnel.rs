@@ -5,6 +5,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use chrono::Utc;
+use sysinfo::{Pid, ProcessRefreshKind, ProcessesToUpdate, System, UpdateKind};
 use tauri::{AppHandle, Emitter};
 use tokio::io::{AsyncBufReadExt, BufReader};
 use tokio::process::Command;
@@ -62,6 +63,272 @@ pub fn is_local_port_free(port: u16) -> bool {
     TcpListener::bind(("127.0.0.1", port)).is_ok()
 }
 
+#[derive(Debug, Clone)]
+struct ManagedSshProc {
+    pid: u32,
+    local_ports: Vec<u16>,
+    session_name: Option<String>,
+}
+
+fn parse_managed_ssh_args(args: &[String]) -> Option<(Vec<u16>, Option<String>)> {
+    let joined = args.join(" ");
+    if !joined.contains("colabpulse_ed25519") || !joined.contains("root@colab-runtime") {
+        return None;
+    }
+
+    let mut local_ports = Vec::new();
+    let mut i = 0;
+    while i < args.len() {
+        let spec_opt = if args[i] == "-L" && i + 1 < args.len() {
+            i += 1;
+            Some(args[i].as_str())
+        } else if let Some(rest) = args[i].strip_prefix("-L") {
+            if !rest.is_empty() {
+                Some(rest)
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+        if let Some(spec) = spec_opt {
+            let parts: Vec<&str> = spec.split(':').collect();
+            let port_opt = match parts.len() {
+                4 => parts[1].parse::<u16>().ok(),
+                3 => parts[0].parse::<u16>().ok(),
+                _ => None,
+            };
+            if let Some(p) = port_opt {
+                if !local_ports.contains(&p) {
+                    local_ports.push(p);
+                }
+            }
+        }
+        i += 1;
+    }
+
+    let mut session_name = None;
+    for arg in args {
+        if let Some(proxy_val) = arg.strip_prefix("ProxyCommand=") {
+            let tokens: Vec<&str> = proxy_val.split_whitespace().collect();
+            for pair in tokens.windows(2) {
+                if pair[0] == "-s" {
+                    let s = pair[1].trim_matches('"').trim_matches('\'');
+                    if !s.is_empty() {
+                        session_name = Some(s.to_string());
+                        break;
+                    }
+                }
+            }
+        }
+    }
+
+    Some((local_ports, session_name))
+}
+
+/// Discover all currently running SSH processes that were created by ColabPulse
+/// (uniquely identified by our dedicated `colabpulse_ed25519` key and `root@colab-runtime` target).
+fn find_managed_ssh_processes() -> Vec<ManagedSshProc> {
+    let mut sys = System::new();
+    sys.refresh_processes_specifics(
+        ProcessesToUpdate::All,
+        true,
+        ProcessRefreshKind::nothing().with_cmd(UpdateKind::Always),
+    );
+    let my_pid = std::process::id();
+    let mut found = Vec::new();
+    for (pid, proc_info) in sys.processes() {
+        let p = pid.as_u32();
+        if p == my_pid || p == 0 {
+            continue;
+        }
+        let args: Vec<String> = proc_info
+            .cmd()
+            .iter()
+            .map(|s| s.to_string_lossy().into_owned())
+            .collect();
+        if let Some((local_ports, session_name)) = parse_managed_ssh_args(&args) {
+            found.push(ManagedSshProc {
+                pid: p,
+                local_ports,
+                session_name,
+            });
+        }
+    }
+    found
+}
+
+fn is_pid_alive(pid: u32) -> bool {
+    if pid == 0 {
+        return false;
+    }
+    let mut sys = System::new();
+    let spid = Pid::from_u32(pid);
+    sys.refresh_processes_specifics(
+        ProcessesToUpdate::Some(&[spid]),
+        true,
+        ProcessRefreshKind::nothing(),
+    );
+    sys.process(spid).is_some()
+}
+
+/// Kill any leftover ColabPulse-managed SSH process holding `port` and wait briefly for OS port release.
+async fn cleanup_managed_ssh_on_port(
+    app: &AppHandle,
+    state: &Arc<AppState>,
+    port: u16,
+) -> bool {
+    let procs = tokio::task::spawn_blocking(find_managed_ssh_processes)
+        .await
+        .unwrap_or_default();
+    let matching: Vec<u32> = procs
+        .into_iter()
+        .filter(|p| p.local_ports.contains(&port))
+        .map(|p| p.pid)
+        .collect();
+    if matching.is_empty() {
+        return false;
+    }
+
+    for pid in &matching {
+        state.push_log(
+            Some(app),
+            "warn",
+            "tunnel",
+            format!("检测到残留的 ColabPulse SSH 进程 (PID {pid}) 占用端口 {port}，正在自动清理..."),
+        );
+        let p = *pid;
+        let _ = tokio::task::spawn_blocking(move || kill_process_tree(p)).await;
+        state.children.unregister(*pid);
+    }
+
+    for _ in 0..18 {
+        if is_local_port_free(port) {
+            return true;
+        }
+        tokio::time::sleep(Duration::from_millis(150)).await;
+    }
+    is_local_port_free(port)
+}
+
+/// Reconcile any orphan ColabPulse-managed SSH tunnel processes left over from a prior crash
+/// or force-quit:
+/// - Healthy tunnels matching a configured tunnel profile are seamlessly ADOPTED (UI shows
+///   Connected + PID, keepalive probing & Stop/Auto-reconnect immediately work).
+/// - Broken or unmatched orphan SSH processes are cleanly terminated so ports are freed.
+pub async fn reconcile_orphan_tunnels_on_startup(app: AppHandle, state: Arc<AppState>) {
+    let orphans = tokio::task::spawn_blocking(find_managed_ssh_processes)
+        .await
+        .unwrap_or_default();
+    if orphans.is_empty() {
+        return;
+    }
+
+    let configs: Vec<TunnelConfig> = state
+        .tunnels
+        .lock()
+        .map(|m| m.values().map(|t| t.config.clone()).collect())
+        .unwrap_or_default();
+
+    let mut adopted_tunnel_ids: std::collections::HashSet<String> = std::collections::HashSet::new();
+
+    for proc_info in orphans {
+        // Match against saved tunnels (prefer exact session name + overlapping local ports)
+        let matched = configs
+            .iter()
+            .filter(|cfg| !adopted_tunnel_ids.contains(&cfg.id))
+            .max_by_key(|cfg| {
+                let port_hits = cfg
+                    .forwards
+                    .iter()
+                    .filter(|r| proc_info.local_ports.contains(&r.local_port))
+                    .count();
+                if port_hits == 0 {
+                    return 0usize;
+                }
+                let session_bonus = if proc_info.session_name.as_deref() == Some(cfg.session_name.as_str()) {
+                    100
+                } else {
+                    0
+                };
+                session_bonus + port_hits
+            })
+            .filter(|cfg| {
+                cfg.forwards
+                    .iter()
+                    .any(|r| proc_info.local_ports.contains(&r.local_port))
+            });
+
+        if let Some(cfg) = matched {
+            let primary_port = cfg
+                .forwards
+                .first()
+                .map(|r| r.local_port)
+                .or_else(|| proc_info.local_ports.first().copied());
+            if let Some(port) = primary_port {
+                if let Some(rtt_ms) = probe_local_forward(port).await {
+                    adopted_tunnel_ids.insert(cfg.id.clone());
+                    state.children.register(proc_info.pid);
+                    update_tunnel_state(&app, &state, &cfg.id, |st| {
+                        st.status = TunnelStatus::Connected;
+                        st.pid = Some(proc_info.pid);
+                        st.latency_ms = Some(rtt_ms);
+                        st.connected_since = Some(Utc::now().to_rfc3339());
+                        st.last_probe_at = Some(Utc::now().to_rfc3339());
+                        st.last_error = None;
+                        push_tunnel_log(
+                            st,
+                            &format!(
+                                "[tunnel] 检测到上次运行残留的健康 SSH 隧道 (PID {}, 127.0.0.1:{port}, RTT {rtt_ms}ms)，已自动接管保活！",
+                                proc_info.pid
+                            ),
+                        );
+                    });
+                    state.push_log(
+                        Some(&app),
+                        "success",
+                        "tunnel",
+                        format!(
+                            "已自动接管后台残留的 SSH 隧道 [{}] (PID {})",
+                            cfg.name, proc_info.pid
+                        ),
+                    );
+                    if let Err(e) = spawn_tunnel_supervisor(
+                        app.clone(),
+                        state.clone(),
+                        cfg.id.clone(),
+                        Some(proc_info.pid),
+                    )
+                    .await
+                    {
+                        state.push_log(
+                            Some(&app),
+                            "warn",
+                            "tunnel",
+                            format!("接管隧道 [{}] 守护循环失败: {e}", cfg.name),
+                        );
+                    }
+                    continue;
+                }
+            }
+        }
+
+        // Unmatched or dead/unresponsive orphan -> clean up so ports are immediately free!
+        let pid = proc_info.pid;
+        let _ = tokio::task::spawn_blocking(move || kill_process_tree(pid)).await;
+        state.children.unregister(pid);
+        state.push_log(
+            Some(&app),
+            "info",
+            "tunnel",
+            format!(
+                "已自动清理上次异常退出残留的失效 SSH 隧道进程 (PID {pid}，端口 {:?})",
+                proc_info.local_ports
+            ),
+        );
+    }
+}
+
 pub fn upsert_tunnel_config(
     state: &Arc<AppState>,
     mut cfg: TunnelConfig,
@@ -109,11 +376,64 @@ pub fn delete_tunnel(app: &AppHandle, state: &Arc<AppState>, tunnel_id: &str) ->
 }
 
 /// Start a managed, keepalive SSH port-forwarding tunnel with automatic reconnect,
-/// TCP loopback health probing, and automatic `--force` recovery on HTTP 429 stale sshd!
+/// TCP loopback health probing, orphan port-conflict self-healing, and automatic `--force`
+/// recovery on HTTP 429 stale sshd!
 pub async fn start_tunnel(
     app: AppHandle,
     state: Arc<AppState>,
     tunnel_id: String,
+) -> Result<TunnelRuntimeState, String> {
+    let tunnel_cfg = {
+        state
+            .tunnels
+            .lock()
+            .map_err(|_| "Tunnels lock poisoned".to_string())?
+            .get(&tunnel_id)
+            .map(|t| t.config.clone())
+            .ok_or_else(|| format!("隧道 '{tunnel_id}' 不存在"))?
+    };
+
+    // Cancel any existing supervisor/PID for this tunnel before checking ports
+    let task_key = format!("tunnel:{tunnel_id}");
+    state.tasks.cancel(&task_key);
+    let old_pid = state
+        .tunnels
+        .lock()
+        .ok()
+        .and_then(|m| m.get(&tunnel_id).and_then(|t| t.pid));
+    if let Some(pid) = old_pid {
+        let _ = tokio::task::spawn_blocking(move || kill_process_tree(pid)).await;
+        state.children.unregister(pid);
+    }
+
+    // Check port conflicts before spawning — auto-clean any leftover ColabPulse SSH processes!
+    for rule in &tunnel_cfg.forwards {
+        if !is_local_port_free(rule.local_port) {
+            let freed = cleanup_managed_ssh_on_port(&app, &state, rule.local_port).await;
+            if !freed {
+                return Err(format!(
+                    "本地端口 127.0.0.1:{} 已被其他非 ColabPulse 进程占用，请释放该端口或更换本地映射端口。",
+                    rule.local_port
+                ));
+            }
+        }
+    }
+
+    update_tunnel_state(&app, &state, &tunnel_id, |st| {
+        st.status = TunnelStatus::Connecting;
+        st.last_error = None;
+        st.reconnect_count = 0;
+        push_tunnel_log(st, "[tunnel] 正在建立压缩 SSH 保活隧道...");
+    });
+
+    spawn_tunnel_supervisor(app, state, tunnel_id, None).await
+}
+
+async fn spawn_tunnel_supervisor(
+    app: AppHandle,
+    state: Arc<AppState>,
+    tunnel_id: String,
+    initial_adopted_pid: Option<u32>,
 ) -> Result<TunnelRuntimeState, String> {
     let tunnel_cfg = {
         state
@@ -132,33 +452,108 @@ pub async fn start_tunnel(
     let colab_bin = find_colab_binary(app_cfg.colab_bin_override.as_deref())
         .ok_or_else(|| "未找到 Google Colab CLI (`colab`)".to_string())?;
 
-    // Check port conflicts before spawning
-    for rule in &tunnel_cfg.forwards {
-        if !is_local_port_free(rule.local_port) {
-            return Err(format!(
-                "本地端口 127.0.0.1:{} 已被占用，请先关闭旧隧道或更换本地端口。",
-                rule.local_port
-            ));
-        }
-    }
-
     let key_path = ensure_managed_ssh_key(&state).await?;
     let task_key = format!("tunnel:{tunnel_id}");
     let cancel = CancellationToken::new();
     let cancel_bg = cancel.clone();
-
-    update_tunnel_state(&app, &state, &tunnel_id, |st| {
-        st.status = TunnelStatus::Connecting;
-        st.last_error = None;
-        st.reconnect_count = 0;
-        push_tunnel_log(st, "[tunnel] 正在建立压缩 SSH 保活隧道...");
-    });
 
     let app_bg = app.clone();
     let state_bg = state.clone();
     let tunnel_id_bg = tunnel_id.clone();
 
     let handle = tokio::spawn(async move {
+        // Phase 0: If we adopted a still-healthy orphan SSH process from before a crash/restart,
+        // keep probing it cleanly until either the user stops it or the process exits.
+        if let Some(adopted_pid) = initial_adopted_pid {
+            let primary_port = state_bg
+                .tunnels
+                .lock()
+                .ok()
+                .and_then(|m| {
+                    m.get(&tunnel_id_bg)
+                        .and_then(|t| t.config.forwards.first().map(|f| f.local_port))
+                })
+                .unwrap_or(8188);
+
+            let mut probe_interval = tokio::time::interval(Duration::from_secs(4));
+            let mut missed_probes: u32 = 0;
+
+            loop {
+                tokio::select! {
+                    biased;
+                    _ = cancel_bg.cancelled() => {
+                        let _ = tokio::task::spawn_blocking(move || kill_process_tree(adopted_pid)).await;
+                        state_bg.children.unregister(adopted_pid);
+                        update_tunnel_state(&app_bg, &state_bg, &tunnel_id_bg, |st| {
+                            st.status = TunnelStatus::Stopped;
+                            st.pid = None;
+                            st.connected_since = None;
+                            st.latency_ms = None;
+                            push_tunnel_log(st, "[tunnel] 已停止接管的 SSH 隧道。");
+                        });
+                        return;
+                    }
+                    _ = probe_interval.tick() => {
+                        let alive = tokio::task::spawn_blocking(move || is_pid_alive(adopted_pid))
+                            .await
+                            .unwrap_or(false);
+                        if !alive {
+                            state_bg.children.unregister(adopted_pid);
+                            break;
+                        }
+                        if let Some(rtt_ms) = probe_local_forward(primary_port).await {
+                            missed_probes = 0;
+                            update_tunnel_state(&app_bg, &state_bg, &tunnel_id_bg, |st| {
+                                st.status = TunnelStatus::Connected;
+                                st.pid = Some(adopted_pid);
+                                st.latency_ms = Some(rtt_ms);
+                                st.last_probe_at = Some(Utc::now().to_rfc3339());
+                                st.last_error = None;
+                            });
+                        } else {
+                            missed_probes += 1;
+                            if missed_probes >= 3 {
+                                let _ = tokio::task::spawn_blocking(move || kill_process_tree(adopted_pid)).await;
+                                state_bg.children.unregister(adopted_pid);
+                                break;
+                            }
+                        }
+                    }
+                }
+            }
+
+            if cancel_bg.is_cancelled() {
+                return;
+            }
+
+            let should_reconnect = state_bg
+                .tunnels
+                .lock()
+                .ok()
+                .and_then(|m| m.get(&tunnel_id_bg).map(|t| t.config.auto_reconnect))
+                .unwrap_or(false);
+
+            if !should_reconnect {
+                update_tunnel_state(&app_bg, &state_bg, &tunnel_id_bg, |st| {
+                    st.status = TunnelStatus::Stopped;
+                    st.pid = None;
+                    st.connected_since = None;
+                    st.latency_ms = None;
+                    push_tunnel_log(st, "[tunnel] 已接管的 SSH 隧道已退出。");
+                });
+                return;
+            }
+
+            update_tunnel_state(&app_bg, &state_bg, &tunnel_id_bg, |st| {
+                st.status = TunnelStatus::Reconnecting;
+                st.pid = None;
+                st.connected_since = None;
+                st.latency_ms = None;
+                st.reconnect_count = st.reconnect_count.saturating_add(1);
+                push_tunnel_log(st, "[keepalive] 已接管的 SSH 隧道断开，正在自动建立新隧道...");
+            });
+        }
+
         let mut attempt: u32 = 0;
         let mut use_force_next = false;
 
@@ -447,14 +842,37 @@ pub fn stop_tunnel(app: &AppHandle, state: &Arc<AppState>, tunnel_id: &str) -> R
     let key = format!("tunnel:{tunnel_id}");
     state.tasks.cancel(&key);
 
-    let pid_opt = state
+    let (pid_opt, local_ports) = state
         .tunnels
         .lock()
         .ok()
-        .and_then(|m| m.get(tunnel_id).and_then(|t| t.pid));
+        .and_then(|m| {
+            m.get(tunnel_id).map(|t| {
+                (
+                    t.pid,
+                    t.config
+                        .forwards
+                        .iter()
+                        .map(|r| r.local_port)
+                        .collect::<Vec<u16>>(),
+                )
+            })
+        })
+        .unwrap_or((None, Vec::new()));
+
     if let Some(pid) = pid_opt {
         kill_process_tree(pid);
         state.children.unregister(pid);
+    }
+
+    // Also clean up any leftover ColabPulse-managed SSH processes bound to this tunnel's ports
+    if !local_ports.is_empty() {
+        for proc_info in find_managed_ssh_processes() {
+            if proc_info.local_ports.iter().any(|p| local_ports.contains(p)) {
+                kill_process_tree(proc_info.pid);
+                state.children.unregister(proc_info.pid);
+            }
+        }
     }
 
     update_tunnel_state(app, state, tunnel_id, |st| {
@@ -594,5 +1012,44 @@ where
     };
     if let Some(st) = snapshot {
         let _ = app.emit("tunnel-updated", &st);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_parse_managed_ssh_args() {
+        let args: Vec<String> = vec![
+            "ssh",
+            "-C",
+            "-N",
+            "-L",
+            "127.0.0.1:8188:127.0.0.1:8188",
+            "-L",
+            "127.0.0.1:13000:127.0.0.1:3000",
+            "-L",
+            "127.0.0.1:10589:127.0.0.1:10588",
+            "-i",
+            "/Users/zhix/Library/Application Support/dev.colabpulse.desktop/ssh/colabpulse_ed25519",
+            "-o",
+            "ProxyCommand=/Users/zhix/.local/bin/colab --auth=oauth2 ssh --proxy-mode -s comfyui --identity /path/colabpulse_ed25519",
+            "root@colab-runtime",
+        ]
+        .into_iter()
+        .map(String::from)
+        .collect();
+
+        let parsed = parse_managed_ssh_args(&args).expect("should match managed ssh");
+        assert_eq!(parsed.0, vec![8188, 13000, 10589]);
+        assert_eq!(parsed.1, Some("comfyui".to_string()));
+
+        // Unrelated user SSH session must NEVER match
+        let unrelated: Vec<String> = vec!["ssh", "-L", "8188:127.0.0.1:8188", "user@my-server.com"]
+            .into_iter()
+            .map(String::from)
+            .collect();
+        assert!(parse_managed_ssh_args(&unrelated).is_none());
     }
 }

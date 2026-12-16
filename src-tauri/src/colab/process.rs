@@ -3,8 +3,9 @@ use std::process::Stdio;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use tokio::io::{AsyncRead, AsyncReadExt, AsyncWriteExt};
+use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::process::{Child, Command};
+use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
 
 use crate::colab::models::ExecResult;
@@ -270,6 +271,177 @@ pub async fn run_bounded_command(
             stdout_task.abort();
             stderr_task.abort();
             Err(err_msg)
+        }
+    };
+
+    if pid > 0 {
+        tracker.unregister(pid);
+    }
+
+    result
+}
+
+/// Run a command like `run_bounded_command`, while streaming every stdout/stderr line in real time
+/// via `on_line(is_stderr, line)` so users can watch live boot/restore/backup script logs.
+pub async fn run_streaming_command<F>(
+    mut cmd: Command,
+    stdin_payload: Option<&[u8]>,
+    timeout: Duration,
+    cancel: Option<CancellationToken>,
+    tracker: &ChildProcessTracker,
+    mut on_line: F,
+) -> Result<ExecResult, String>
+where
+    F: FnMut(bool, &str) + Send,
+{
+    configure_command(&mut cmd, false);
+    cmd.stdin(if stdin_payload.is_some() {
+        Stdio::piped()
+    } else {
+        Stdio::null()
+    });
+    cmd.stdout(Stdio::piped());
+    cmd.stderr(Stdio::piped());
+
+    let started = Instant::now();
+    let mut child: Child = cmd
+        .spawn()
+        .map_err(|e| format!("Failed to spawn process: {e}"))?;
+
+    let pid = child.id().unwrap_or(0);
+    if pid > 0 {
+        tracker.register(pid);
+    }
+
+    if let Some(payload) = stdin_payload {
+        if let Some(mut stdin) = child.stdin.take() {
+            let data = payload.to_vec();
+            tokio::spawn(async move {
+                let _ = stdin.write_all(&data).await;
+                let _ = stdin.shutdown().await;
+            });
+        }
+    }
+
+    let stdout_pipe = child.stdout.take();
+    let stderr_pipe = child.stderr.take();
+    let (line_tx, mut line_rx) = mpsc::channel::<(bool, String)>(256);
+
+    let out_tx = line_tx.clone();
+    let stdout_task = tokio::spawn(async move {
+        let mut buf = String::new();
+        let mut truncated = false;
+        if let Some(out) = stdout_pipe {
+            let mut reader = BufReader::new(out).lines();
+            while let Ok(Some(line)) = reader.next_line().await {
+                if buf.len() + line.len() + 1 <= MAX_STREAM_CAPTURE_BYTES {
+                    if !buf.is_empty() {
+                        buf.push('\n');
+                    }
+                    buf.push_str(&line);
+                } else {
+                    truncated = true;
+                }
+                if out_tx.send((false, line)).await.is_err() {
+                    break;
+                }
+            }
+        }
+        (buf, truncated)
+    });
+
+    let err_tx = line_tx.clone();
+    let stderr_task = tokio::spawn(async move {
+        let mut buf = String::new();
+        let mut truncated = false;
+        if let Some(err) = stderr_pipe {
+            let mut reader = BufReader::new(err).lines();
+            while let Ok(Some(line)) = reader.next_line().await {
+                if buf.len() + line.len() + 1 <= MAX_STREAM_CAPTURE_BYTES {
+                    if !buf.is_empty() {
+                        buf.push('\n');
+                    }
+                    buf.push_str(&line);
+                } else {
+                    truncated = true;
+                }
+                if err_tx.send((true, line)).await.is_err() {
+                    break;
+                }
+            }
+        }
+        (buf, truncated)
+    });
+    drop(line_tx);
+
+    let deadline = tokio::time::Instant::now() + timeout;
+    let mut aborted_err: Option<String> = None;
+
+    loop {
+        if let Some(ref tok) = cancel {
+            tokio::select! {
+                biased;
+                _ = tok.cancelled() => {
+                    aborted_err = Some("Cancelled".to_string());
+                    break;
+                }
+                _ = tokio::time::sleep_until(deadline) => {
+                    aborted_err = Some(format!("Command timed out after {}s", timeout.as_secs()));
+                    break;
+                }
+                msg = line_rx.recv() => {
+                    match msg {
+                        Some((is_err, line)) => on_line(is_err, &line),
+                        None => break,
+                    }
+                }
+            }
+        } else {
+            tokio::select! {
+                biased;
+                _ = tokio::time::sleep_until(deadline) => {
+                    aborted_err = Some(format!("Command timed out after {}s", timeout.as_secs()));
+                    break;
+                }
+                msg = line_rx.recv() => {
+                    match msg {
+                        Some((is_err, line)) => on_line(is_err, &line),
+                        None => break,
+                    }
+                }
+            }
+        }
+    }
+
+    let result = if let Some(err_msg) = aborted_err {
+        if pid > 0 {
+            kill_process_tree(pid);
+        }
+        let _ = child.kill().await;
+        let _ = child.wait().await;
+        stdout_task.abort();
+        stderr_task.abort();
+        Err(err_msg)
+    } else {
+        let status_res = tokio::time::timeout(Duration::from_secs(15), child.wait()).await;
+        let (stdout, out_trunc) = stdout_task.await.unwrap_or_default();
+        let (stderr, err_trunc) = stderr_task.await.unwrap_or_default();
+        match status_res {
+            Ok(Ok(status)) => Ok(ExecResult {
+                exit_code: status.code().unwrap_or(-1),
+                stdout,
+                stderr,
+                duration_ms: started.elapsed().as_millis() as u64,
+                truncated: out_trunc || err_trunc,
+            }),
+            Ok(Err(e)) => Err(format!("Process wait error: {e}")),
+            Err(_) => {
+                if pid > 0 {
+                    kill_process_tree(pid);
+                }
+                let _ = child.kill().await;
+                Err(format!("Command timed out after {}s", timeout.as_secs()))
+            }
         }
     };
 

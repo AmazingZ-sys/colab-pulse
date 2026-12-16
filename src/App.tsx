@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import {
   Activity,
   ArrowUpCircle,
@@ -14,6 +14,10 @@ import {
 } from "lucide-react";
 import { useTauriEvent } from "./hooks/useTauriEvent";
 import { api } from "./lib/api";
+import {
+  isLifecycleRunActive,
+  LifecycleLogDrawer,
+} from "./components/LifecycleLogDrawer";
 import { AccountsPage } from "./pages/AccountsPage";
 import { DriveBackupPage } from "./pages/DriveBackupPage";
 import { InstancesPage } from "./pages/InstancesPage";
@@ -30,6 +34,7 @@ import type {
   CliEnvironmentInfo,
   ColabSession,
   DriveMountState,
+  LifecycleRunState,
   LogEntry,
   SessionMonitorState,
   SniperTaskState,
@@ -76,6 +81,10 @@ export default function App() {
   const [driveMounts, setDriveMounts] = useState<DriveMountState[]>([]);
   const [backupProfiles, setBackupProfiles] = useState<BackupProfile[]>([]);
   const [transferJobs, setTransferJobs] = useState<TransferJobState[]>([]);
+  const [lifecycleRuns, setLifecycleRuns] = useState<LifecycleRunState[]>([]);
+  const [logDrawerOpen, setLogDrawerOpen] = useState(false);
+  const [selectedRunId, setSelectedRunId] = useState<string | null>(null);
+  const seenRunIdsRef = useRef<Set<string>>(new Set());
   const [tunnels, setTunnels] = useState<TunnelRuntimeState[]>([]);
   const [monitors, setMonitors] = useState<Record<string, SessionMonitorState>>({});
   const [logs, setLogs] = useState<LogEntry[]>([]);
@@ -176,7 +185,7 @@ export default function App() {
 
     (async () => {
       try {
-        const [cfg, ver, accs, snipers, mounts, profs, jobs, tuns, mons, glLogs] =
+        const [cfg, ver, accs, snipers, mounts, profs, jobs, lcRuns, tuns, mons, glLogs] =
           await Promise.all([
             api.getAppConfig(),
             api.getAppVersionInfo(),
@@ -185,6 +194,7 @@ export default function App() {
             api.listDriveMounts(),
             api.listBackupProfiles(),
             api.listTransferJobs(),
+            api.listLifecycleRuns(),
             api.listTunnels(),
             api.listSessionMonitors(),
             api.getGlobalLogs(),
@@ -197,6 +207,8 @@ export default function App() {
         setDriveMounts(mounts);
         setBackupProfiles(profs);
         setTransferJobs(jobs);
+        for (const r of lcRuns) seenRunIdsRef.current.add(r.runId);
+        setLifecycleRuns(lcRuns);
         setTunnels(tuns);
         const monMap: Record<string, SessionMonitorState> = {};
         for (const m of mons) monMap[m.key] = m;
@@ -306,6 +318,25 @@ export default function App() {
     });
   });
 
+  useTauriEvent<LifecycleRunState>("lifecycle-updated", (run) => {
+    const isNew = !seenRunIdsRef.current.has(run.runId);
+    seenRunIdsRef.current.add(run.runId);
+    if (seenRunIdsRef.current.size > 60) {
+      seenRunIdsRef.current = new Set(Array.from(seenRunIdsRef.current).slice(-30));
+    }
+    setLifecycleRuns((prev) => {
+      const exists = prev.some((r) => r.runId === run.runId);
+      const next = exists
+        ? prev.map((r) => (r.runId === run.runId ? run : r))
+        : [run, ...prev];
+      return next.slice(0, 20);
+    });
+    if (isNew) {
+      setSelectedRunId(run.runId);
+      setLogDrawerOpen(true);
+    }
+  });
+
   useTauriEvent<TunnelRuntimeState>("tunnel-updated", (tun) => {
     setTunnels((prev) => {
       const exists = prev.some((t) => t.config.id === tun.config.id);
@@ -338,6 +369,16 @@ export default function App() {
   const activeTransfersCount = transferJobs.filter(
     (j) => !["completed", "failed", "cancelled"].includes(j.phase)
   ).length;
+  const activeLifecycleRun = lifecycleRuns.find(isLifecycleRunActive) ?? null;
+
+  const openLifecycleLogs = (runId?: string) => {
+    if (runId) {
+      setSelectedRunId(runId);
+    } else if (lifecycleRuns[0]) {
+      setSelectedRunId(lifecycleRuns[0].runId);
+    }
+    setLogDrawerOpen(true);
+  };
 
   const hasVisibleUpdate =
     Boolean(updateInfo?.hasUpdate) &&
@@ -501,8 +542,10 @@ export default function App() {
                 sessions={sessions}
                 monitors={monitors}
                 config={config}
+                lifecycleRuns={lifecycleRuns}
                 loading={initialLoading || sessionsLoading}
                 onRefreshSessions={refreshSessions}
+                onOpenLifecycleLogs={openLifecycleLogs}
                 onToast={pushToast}
                 onNavigate={setActiveTab}
               />
@@ -583,7 +626,27 @@ export default function App() {
           </span>
         </div>
         <div className="flex items-center gap-3">
-          <span className="truncate max-w-md text-slate-500">
+          {activeLifecycleRun ? (
+            <button
+              onClick={() => openLifecycleLogs(activeLifecycleRun.runId)}
+              className="inline-flex items-center gap-1.5 px-2 py-0.5 rounded-md bg-cyan-500/20 border border-cyan-500/40 text-cyan-200 hover:bg-cyan-500/30 transition animate-pulse"
+            >
+              <Loader2 className="w-3 h-3 animate-spin text-cyan-300" />
+              <span className="max-w-[240px] truncate">
+                {activeLifecycleRun.kind === "startup" ? "开机脚本" : "关机脚本"} ·{" "}
+                {activeLifecycleRun.stageLabel}
+              </span>
+            </button>
+          ) : (
+            <button
+              onClick={() => openLifecycleLogs()}
+              className="inline-flex items-center gap-1 text-slate-300 hover:text-cyan-300 transition"
+            >
+              <TerminalSquare className="w-3 h-3" />
+              脚本日志{lifecycleRuns.length > 0 ? ` (${lifecycleRuns.length})` : ""}
+            </button>
+          )}
+          <span className="truncate max-w-sm text-slate-500">
             {logs.length > 0 ? logs[logs.length - 1].message : "就绪"}
           </span>
           <button
@@ -594,6 +657,16 @@ export default function App() {
           </button>
         </div>
       </footer>
+
+      {/* Live Startup / Shutdown Script Execution Log Drawer */}
+      <LifecycleLogDrawer
+        open={logDrawerOpen}
+        runs={lifecycleRuns}
+        selectedRunId={selectedRunId}
+        onSelectRun={setSelectedRunId}
+        onClose={() => setLogDrawerOpen(false)}
+        onToast={pushToast}
+      />
 
       {/* Floating Toasts */}
       {toasts.length > 0 && (

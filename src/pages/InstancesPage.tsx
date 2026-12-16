@@ -18,6 +18,7 @@ import {
   Zap,
 } from "lucide-react";
 import { Sparkline } from "../components/Sparkline";
+import { isLifecycleRunActive } from "../components/LifecycleLogDrawer";
 import { api, formatDuration } from "../lib/api";
 import {
   ACCELERATOR_SPECS,
@@ -25,6 +26,7 @@ import {
   type AppConfig,
   type ColabSession,
   type ExecResult,
+  type LifecycleRunState,
   type PortForwardRule,
   type SessionMonitorState,
 } from "../types/colab";
@@ -34,8 +36,10 @@ interface InstancesPageProps {
   sessions: ColabSession[];
   monitors: Record<string, SessionMonitorState>;
   config: AppConfig | null;
+  lifecycleRuns?: LifecycleRunState[];
   loading?: boolean;
   onRefreshSessions: () => Promise<void>;
+  onOpenLifecycleLogs?: (runId?: string) => void;
   onToast: (type: "info" | "success" | "error", msg: string) => void;
   onNavigate: (tab: string) => void;
 }
@@ -45,8 +49,10 @@ export const InstancesPage: React.FC<InstancesPageProps> = ({
   sessions,
   monitors,
   config,
+  lifecycleRuns = [],
   loading = false,
   onRefreshSessions,
+  onOpenLifecycleLogs,
   onToast,
   onNavigate,
 }) => {
@@ -152,7 +158,6 @@ export const InstancesPage: React.FC<InstancesPageProps> = ({
     if (!activeSession) return;
     setProbing(true);
     try {
-      await api.startMonitor(activeSession.accountId, activeSession.name, intervalSec);
       await api.probeMonitorOnce(activeSession.accountId, activeSession.name);
       onToast("success", "已完成一次实时采样");
     } catch (e) {
@@ -241,6 +246,15 @@ export const InstancesPage: React.FC<InstancesPageProps> = ({
           </p>
         </div>
         <div className="flex items-center gap-2">
+          {onOpenLifecycleLogs && (
+            <button
+              onClick={() => onOpenLifecycleLogs(lifecycleRuns[0]?.runId)}
+              className="inline-flex items-center gap-1.5 px-3 py-2 rounded-lg text-xs font-medium bg-slate-800/90 text-cyan-300 border border-cyan-500/25 hover:bg-slate-700"
+            >
+              <Terminal className="w-3.5 h-3.5" />
+              开/关机日志{lifecycleRuns.length > 0 ? ` (${lifecycleRuns.length})` : ""}
+            </button>
+          )}
           <button
             onClick={handleRefresh}
             disabled={refreshing}
@@ -258,6 +272,62 @@ export const InstancesPage: React.FC<InstancesPageProps> = ({
           </button>
         </div>
       </div>
+
+      {/* Latest Boot / Shutdown Script Execution Banner */}
+      {lifecycleRuns.length > 0 && onOpenLifecycleLogs && (() => {
+        const latestRun = lifecycleRuns[0];
+        const running = isLifecycleRunActive(latestRun);
+        const ok = latestRun.stage === "succeeded";
+        return (
+          <div
+            className={`rounded-xl border px-4 py-3 flex flex-wrap items-center justify-between gap-3 text-xs ${
+              running
+                ? "bg-cyan-500/10 border-cyan-500/35"
+                : ok
+                ? "bg-emerald-500/8 border-emerald-500/25"
+                : "bg-rose-500/10 border-rose-500/30"
+            }`}
+          >
+            <div className="flex items-center gap-2.5 min-w-0">
+              {running ? (
+                <Loader2 className="w-4 h-4 animate-spin text-cyan-400 shrink-0" />
+              ) : (
+                <Terminal
+                  className={`w-4 h-4 shrink-0 ${ok ? "text-emerald-400" : "text-rose-400"}`}
+                />
+              )}
+              <div className="min-w-0">
+                <div className="flex items-center gap-2 flex-wrap">
+                  <span className="font-semibold text-white">
+                    [{latestRun.sessionName}]{" "}
+                    {latestRun.kind === "startup" ? "开机同步/恢复脚本" : "优雅关机备份脚本"}
+                  </span>
+                  <span
+                    className={`px-1.5 py-0.5 rounded text-[10px] font-mono ${
+                      running
+                        ? "bg-cyan-500/20 text-cyan-200"
+                        : ok
+                        ? "bg-emerald-500/20 text-emerald-200"
+                        : "bg-rose-500/20 text-rose-200"
+                    }`}
+                  >
+                    {latestRun.stageLabel}
+                  </span>
+                </div>
+                <div className="text-[11px] font-mono text-slate-300/90 truncate max-w-2xl mt-0.5">
+                  {latestRun.logs[latestRun.logs.length - 1] ?? latestRun.message}
+                </div>
+              </div>
+            </div>
+            <button
+              onClick={() => onOpenLifecycleLogs(latestRun.runId)}
+              className="shrink-0 px-3 py-1.5 rounded-lg text-xs font-semibold bg-slate-900/90 text-cyan-300 border border-cyan-500/30 hover:bg-slate-800 transition"
+            >
+              查看实时日志窗口 →
+            </button>
+          </div>
+        );
+      })()}
 
       {/* Create Instance Panel */}
       {showCreate && (
