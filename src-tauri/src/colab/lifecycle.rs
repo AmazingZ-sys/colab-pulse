@@ -136,7 +136,11 @@ if [ ! -d /content/drive/MyDrive ]; then
 fi
 if [ -f /content/drive/MyDrive/Toonflow_Storage/restore_all.sh ]; then
   echo "[startup] Running /content/drive/MyDrive/Toonflow_Storage/restore_all.sh ..."
-  bash /content/drive/MyDrive/Toonflow_Storage/restore_all.sh
+  AUTO_PULL_WORKFLOW_MODELS=0 bash /content/drive/MyDrive/Toonflow_Storage/restore_all.sh
+  if [ -f /content/drive/MyDrive/ComfyUI_Storage/pull_workflow_models.py ]; then
+    echo "[startup] Concurrently pulling ComfyUI workflow models..."
+    python3 /content/drive/MyDrive/ComfyUI_Storage/pull_workflow_models.py
+  fi
 elif [ -f /content/drive/MyDrive/ComfyUI_Storage/restore_comfyui.sh ]; then
   echo "[startup] Running /content/drive/MyDrive/ComfyUI_Storage/restore_comfyui.sh ..."
   ENABLE_CLOUDFLARED=0 bash /content/drive/MyDrive/ComfyUI_Storage/restore_comfyui.sh
@@ -799,6 +803,45 @@ pub struct StartupOptions {
     pub cancel: Option<CancellationToken>,
 }
 
+/// Extract a concise error summary from a failed hook's stdout/stderr so failure banners don't
+/// duplicate dozens of already-streamed polling lines.
+pub fn summarize_hook_failure(stdout: &str, stderr: &str) -> String {
+    let mut error_lines: Vec<&str> = Vec::new();
+    for src in [stderr, stdout] {
+        for raw in src.lines() {
+            let line = raw.trim();
+            if line.is_empty() {
+                continue;
+            }
+            if line.starts_with("ERROR:")
+                || line.contains("ERROR:")
+                || line.contains("FAILED")
+                || line.contains("Traceback")
+            {
+                if !error_lines.contains(&line) {
+                    error_lines.push(line);
+                }
+            }
+        }
+    }
+    if !error_lines.is_empty() {
+        let start = error_lines.len().saturating_sub(4);
+        return error_lines[start..].join("\n");
+    }
+
+    let mut tail: Vec<&str> = Vec::new();
+    for src in [stdout, stderr] {
+        for raw in src.lines() {
+            let line = raw.trim();
+            if !line.is_empty() {
+                tail.push(line);
+            }
+        }
+    }
+    let start = tail.len().saturating_sub(4);
+    tail[start..].join("\n")
+}
+
 /// Extract `SYNC_MARKER=<id>` emitted by local pre-boot push scripts (e.g., `sync_toonflow_drive.sh push`).
 pub fn extract_sync_marker(text: &str) -> Option<String> {
     for line in text.lines() {
@@ -880,15 +923,21 @@ else:
             detail = f"files={{exp_files}},bytes={{exp_bytes}}"
             if isinstance(recent, list):
                 missing_recent = 0
+                samples = []
                 for item in recent:
                     rel = item.get("rel", "")
                     size = int(item.get("size", -1))
                     full = os.path.join(drive_root, rel)
                     try:
-                        if os.path.getsize(full) != size:
+                        act = os.path.getsize(full)
+                        if act != size:
                             missing_recent += 1
+                            if len(samples) < 3:
+                                samples.append(f"{{os.path.basename(rel) or rel}}: {{act}}/{{size}}")
                     except OSError:
                         missing_recent += 1
+                        if len(samples) < 3:
+                            samples.append(f"{{os.path.basename(rel) or rel}}: missing/{{size}}")
                 got_files = 0
                 got_bytes = 0
                 for sub in ("workspaces", "assets"):
@@ -916,7 +965,8 @@ else:
                                 pass
                 if missing_recent > 0 or got_files < exp_files or got_bytes < exp_bytes:
                     ready = False
-                    detail = f"have {{got_files}}/{{exp_files}} files, {{got_bytes}}/{{exp_bytes}} bytes, missing {{missing_recent}} recent"
+                    sample_suffix = f" [{{', '.join(samples)}}]" if samples else ""
+                    detail = f"have {{got_files}}/{{exp_files}} files, {{got_bytes}}/{{exp_bytes}} bytes, missing {{missing_recent}} recent{{sample_suffix}}"
             print(f"REMOTE_CHECK={{'READY' if ready else 'WAIT_FILES'}}|{{cur}}|{{detail}}")
     except Exception as e:
         print(f"REMOTE_CHECK=BAD_META||{{e}}")
@@ -1557,10 +1607,18 @@ async fn graceful_stop_session_cancellable(
                     }
                     sections.push(format!("--- 远端 VM 关机命令输出 ---\n{}", out.stdout.trim()));
                     if out.exit_code != 0 && cfg.abort_stop_on_shutdown_failure {
-                        let msg = format!(
-                            "远端关机命令返回错误码 {}，按安全策略已中止停机！（如需跳过备份请点「强制关机」）\n{}",
-                            out.exit_code, out.stdout
-                        );
+                        let summary = summarize_hook_failure(&out.stdout, &out.stderr);
+                        let msg = if summary.is_empty() {
+                            format!(
+                                "远端关机命令返回错误码 {}，按安全策略已中止停机！（如需跳过备份请点「强制关机」）",
+                                out.exit_code
+                            )
+                        } else {
+                            format!(
+                                "远端关机命令返回错误码 {}，按安全策略已中止停机！（如需跳过备份请点「强制关机」）\n{}",
+                                out.exit_code, summary
+                            )
+                        };
                         tracker.finish(
                             LifecycleRunStage::Failed,
                             "关机备份失败（已中止停机）",
@@ -1651,10 +1709,18 @@ async fn graceful_stop_session_cancellable(
                         }
                     ));
                     if lr.exit_code != 0 && cfg.abort_stop_on_shutdown_failure {
-                        let msg = format!(
-                            "本机落盘校验未通过 (Exit={})，已中止停机以防 Drive 缓存丢失！（如需跳过请点「强制关机」）\n{}\n{}",
-                            lr.exit_code, lr.stdout, lr.stderr
-                        );
+                        let summary = summarize_hook_failure(&lr.stdout, &lr.stderr);
+                        let msg = if summary.is_empty() {
+                            format!(
+                                "本机落盘校验未通过 (Exit={})，已中止停机以防 Drive 缓存丢失！（如需跳过请点「强制关机」）",
+                                lr.exit_code
+                            )
+                        } else {
+                            format!(
+                                "本机落盘校验未通过 (Exit={})，已中止停机以防 Drive 缓存丢失！（如需跳过请点「强制关机」）\n{}",
+                                lr.exit_code, summary
+                            )
+                        };
                         tracker.finish(
                             LifecycleRunStage::Failed,
                             "本机落盘校验失败（已中止停机）",
@@ -1751,7 +1817,7 @@ async fn graceful_stop_session_cancellable(
             "lifecycle",
             "执行本机停机后回拉同步命令...",
         );
-        if let Ok(pr) = run_local_shell_script_streaming(
+        match run_local_shell_script_streaming(
             state,
             &cfg.local_after_stop_command,
             &[
@@ -1765,7 +1831,25 @@ async fn graceful_stop_session_cancellable(
         )
         .await
         {
-            sections.push(format!("--- 本机回拉同步输出 ---\n{}", pr.stdout.trim()));
+            Ok(pr) => {
+                sections.push(format!("--- 本机回拉同步输出 ---\n{}", pr.stdout.trim()));
+                if pr.exit_code != 0 {
+                    let summary = summarize_hook_failure(&pr.stdout, &pr.stderr);
+                    let warn_msg = format!(
+                        "本机停机后回拉同步返回非零退出码 (Exit={})，Colab VM 已安全停止，请稍后手动重试 pull: {}",
+                        pr.exit_code, summary
+                    );
+                    tracker.push_line(&format!("[WARN] {warn_msg}"));
+                    state.push_log(Some(app), "warn", "lifecycle", warn_msg);
+                }
+            }
+            Err(e) => {
+                let warn_msg = format!(
+                    "本机停机后回拉同步执行异常（Colab VM 已安全停止，可稍后手动重试 pull）: {e}"
+                );
+                tracker.push_line(&format!("[WARN] {warn_msg}"));
+                state.push_log(Some(app), "warn", "lifecycle", warn_msg);
+            }
         }
     }
 
@@ -1908,5 +1992,19 @@ mod tests {
             ))
         );
         assert_eq!(parse_remote_sync_check_line("unrelated output"), None);
+    }
+
+    #[test]
+    fn test_summarize_hook_failure() {
+        let noisy_stdout = (0..50)
+            .map(|_| "[sync] marker seen, waiting for files (missing 2 recent)...")
+            .collect::<Vec<_>>()
+            .join("\n");
+        let stderr = "ERROR: Timed out after 240s waiting for local Google Drive marker=abc";
+        let summary = summarize_hook_failure(&noisy_stdout, stderr);
+        assert_eq!(summary, stderr);
+
+        let fallback = summarize_hook_failure("line1\nline2\nline3\nline4\nline5", "");
+        assert_eq!(fallback, "line2\nline3\nline4\nline5");
     }
 }

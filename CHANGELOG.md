@@ -4,6 +4,16 @@ All notable changes to **ColabPulse** will be documented in this file.
 
 ## [Unreleased]
 
+## [v1.0.10] - 2026-12-17
+
+### Fixed & Improved
+- **修复「ComfyUI + Toonflow」开机预设未自动拉取工作流模型的问题**：
+  - 在 `COMFY_TOONFLOW_STARTUP_CMD` 的 `restore_all.sh` 分支中透传 `AUTO_PULL_WORKFLOW_MODELS=0` 并在执行完毕后显式调用 `/content/drive/MyDrive/ComfyUI_Storage/pull_workflow_models.py`，既保证开机自动并发拉取全部工作流模型，又避免与新版 `restore_all.sh` 重复预检。
+- **优化关机钩子报错摘要与远端同步诊断**：
+  - 新增 `summarize_hook_failure`，关机或本机落盘校验失败时仅提炼关键错误行，不再在提示横幅中堆叠大量轮询输出；同时补齐停机后本机回拉（`after_stop`）非零退出或异常的明确告警日志。
+  - 远端 Drive 同步核验（`REMOTE_CHECK=WAIT_FILES`）补充缺失或字节数不一致的文件样本明细，便于定位同步卡顿文件。
+
+
 ## [v1.0.9] - 2026-12-16
 
 ### Improved
